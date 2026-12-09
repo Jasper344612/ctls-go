@@ -8,13 +8,17 @@ import (
 )
 
 type Profile struct {
-	ID     string
-	Client *TLSClientProfile
-	Server *TLSServerProfile
+	ID       string
+	Client   *TLSClientProfile
+	Server   *TLSServerProfile
+	H2Client *H2ClientProfile
 }
 
 func (p Profile) Clone() Profile {
-	return Profile{ID: p.ID, Client: p.Client.Clone(), Server: p.Server.Clone()}
+	return Profile{
+		ID: p.ID, Client: p.Client.Clone(), Server: p.Server.Clone(),
+		H2Client: p.H2Client.Clone(),
+	}
 }
 
 // Registry is safe for concurrent use. Its zero value is ready to use.
@@ -26,7 +30,7 @@ type Registry struct {
 var profileID = regexp.MustCompile(`^[a-z][a-z0-9-]*/[a-z0-9]+([._-][a-z0-9]+)*$`)
 
 func (r *Registry) Register(p Profile) error {
-	if !profileID.MatchString(p.ID) || (p.Client == nil && p.Server == nil) {
+	if !profileID.MatchString(p.ID) || (p.Client == nil && p.Server == nil && p.H2Client == nil) {
 		return fmt.Errorf("profile: invalid profile %q", p.ID)
 	}
 	r.mu.Lock()

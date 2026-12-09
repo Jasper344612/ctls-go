@@ -5,6 +5,7 @@ import (
 	"ctls/profile/chrome"
 	"ctls/profile/nginx"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -12,7 +13,7 @@ import (
 
 func TestRegistryCloneIsolation(t *testing.T) {
 	var registry profile.Registry
-	original := profile.Profile{ID: chrome.V133ID, Client: chrome.V133(), Server: nginx.V131OpenSSL35()}
+	original := profile.Profile{ID: chrome.V133ID, Client: chrome.V133(), Server: nginx.V131OpenSSL35(), H2Client: chrome.H2V133()}
 	if err := registry.Register(original); err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +36,12 @@ func TestRegistryCloneIsolation(t *testing.T) {
 		p.Client.Close.ByAlert[46] = profile.CloseRST
 		p.Server.PSKModes[0] = 0
 		p.Server.Close.ByAlert[20] = profile.CloseNotify
+		p.H2Client.InitialSettings[0].Value = 0
+		p.H2Client.PseudoHeaderOrder[0] = ":path"
+		p.H2Client.DefaultHeaders[0].Value = "changed"
+		p.H2Client.LiteralHeaders[0] = ":scheme"
+		p.H2Client.RequestPriority.Weight = 42
+		p.H2Client.Errors.InvalidSettings[5] = profile.H2CloseNotify
 	}
 	update(original)
 	copy, ok := registry.Get(chrome.V133ID)
@@ -44,6 +51,7 @@ func TestRegistryCloneIsolation(t *testing.T) {
 	update(copy.Clone())
 
 	wantClient, wantServer := chrome.V133(), nginx.V131OpenSSL35()
+	wantH2 := chrome.H2V133()
 	for _, p := range []profile.Profile{copy, mustGet(t, &registry, chrome.V133ID)} {
 		if p.Client.CipherSuites[0] != wantClient.CipherSuites[0] ||
 			p.Client.ALPN[0] != wantClient.ALPN[0] ||
@@ -53,7 +61,7 @@ func TestRegistryCloneIsolation(t *testing.T) {
 			p.Client.Alerts[profile.CertificateRejected] != profile.AlertCertificateUnknown ||
 			p.Client.Close.ByAlert[46] != profile.CloseFIN ||
 			p.Server.PSKModes[0] != wantServer.PSKModes[0] ||
-			p.Server.Close.ByAlert[20] != profile.CloseFIN {
+			p.Server.Close.ByAlert[20] != profile.CloseFIN || !reflect.DeepEqual(p.H2Client, wantH2) {
 			t.Fatal("a clone mutated the registered profile")
 		}
 	}

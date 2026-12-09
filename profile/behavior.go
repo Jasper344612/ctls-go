@@ -1,4 +1,4 @@
-// Package profile describes the wire behavior of TLS clients and servers.
+// Package profile describes the wire behavior of TLS and HTTP/2 peers.
 package profile
 
 import "time"

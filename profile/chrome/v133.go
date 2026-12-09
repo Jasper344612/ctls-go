@@ -45,8 +45,38 @@ func V133() *profile.TLSClientProfile {
 	return p
 }
 
+// H2V133 returns a fresh HTTP/2 profile for the pinned Chrome navigation.
+func H2V133() *profile.H2ClientProfile {
+	p := h2Common()
+	// http_network_session.h:HttpNetworkSessionParams defaults the switch off;
+	// the pinned browser enables it, as seen in each initial SETTINGS capture.
+	p.GREASESetting.Enabled = true
+	// spdy_http_utils.cc:CreateSpdyHeadersFromHttpRequest preserves input
+	// order and appends the priority field. Values are from the pinned
+	// macOS headless navigation capture (normal-chrome-1).
+	p.DefaultHeaders = []profile.H2Header{
+		{Name: "sec-ch-ua", Value: `"Chromium";v="133", "Not(A:Brand";v="99"`},
+		{Name: "sec-ch-ua-mobile", Value: "?0"},
+		{Name: "sec-ch-ua-platform", Value: `"macOS"`},
+		{Name: "accept-language", Value: "zh-CN,zh;q=0.9"},
+		{Name: "upgrade-insecure-requests", Value: "1"},
+		{Name: "user-agent", Value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/133.0.0.0 Safari/537.36"},
+		{Name: "accept", Value: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"},
+		{Name: "sec-fetch-site", Value: "none"},
+		{Name: "sec-fetch-mode", Value: "navigate"},
+		{Name: "sec-fetch-user", Value: "?1"},
+		{Name: "sec-fetch-dest", Value: "document"},
+		{Name: "accept-encoding", Value: "gzip, deflate, br, zstd"},
+		{Name: "priority", Value: "u=0, i"},
+	}
+	// spdy_session.cc:CreateHeaders delegates compression to the framer.
+	// The pinned capture encodes /baseline as a literal without indexing.
+	p.LiteralHeaders = []string{":path"}
+	return p
+}
+
 func init() {
-	if err := profile.Register(profile.Profile{ID: V133ID, Client: V133()}); err != nil {
+	if err := profile.Register(profile.Profile{ID: V133ID, Client: V133(), H2Client: H2V133()}); err != nil {
 		panic(err)
 	}
 }

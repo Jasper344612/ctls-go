@@ -1,4 +1,4 @@
-// Package chrome provides TLS profiles for Chromium releases.
+// Package chrome provides protocol profiles for Chromium releases.
 package chrome
 
 import "ctls/profile"
