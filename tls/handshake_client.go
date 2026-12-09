@@ -534,7 +534,9 @@ func (c *Conn) pickTLSVersion(serverHello *serverHelloMsg) error {
 
 	vers, ok := c.config.mutualVersion(roleClient, c.quic != nil, []uint16{peerVersion})
 	if !ok {
-		c.sendAlert(alertProtocolVersion)
+		// BoringSSL handshake_client.cc:do_read_server_hello sends
+		// protocol_version when the selected version is unsupported.
+		c.sendProtocolAlert(profile.UnsupportedVersion, alertProtocolVersion)
 		return fmt.Errorf("tls: server selected unsupported protocol version %x", peerVersion)
 	}
 

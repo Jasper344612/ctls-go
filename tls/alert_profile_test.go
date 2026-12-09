@@ -17,6 +17,47 @@ import (
 	"time"
 )
 
+func TestChromeAlertPolicyMappings(t *testing.T) {
+	cases := []struct {
+		kind profile.ErrorKind
+		want alert
+	}{
+		{profile.CertificateRejected, alertCertificateUnknown},
+		{profile.MalformedServerHello, alertDecodeError},
+		{profile.UnsolicitedALPN, alertIllegalParameter},
+		{profile.DuplicateExtension, alertDecodeError},
+		{profile.BadCiphertext, alertBadRecordMAC},
+		{profile.UnsupportedVersion, alertProtocolVersion},
+		{profile.UnsupportedGroup, alertIllegalParameter},
+		{profile.UnsupportedSignature, alertIllegalParameter},
+		{profile.InvalidExtension, alertUnsupportedExtension},
+		{profile.InvalidHelloRetryRequest, alertIllegalParameter},
+		{profile.RepeatedHelloRetryRequest, alertUnexpectedMessage},
+		{profile.MissingExtension, alertMissingExtension},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.kind), func(t *testing.T) {
+			clientWire, peerWire := testWire(t, false)
+			client := Client(clientWire, &Config{ClientProfile: chrome.V133()})
+			done := make(chan error, 1)
+			go func() { done <- client.sendProtocolAlert(tc.kind, alert(255)) }()
+			assertPlainAlert(t, peerWire, tc.want)
+			<-done
+		})
+	}
+}
+
+func TestGenericAlertPolicyOverride(t *testing.T) {
+	clientWire, peerWire := testWire(t, false)
+	p := chrome.V133()
+	p.Alerts[profile.GenericAlertIllegalParameter] = uint8(alertHandshakeFailure)
+	client := Client(clientWire, &Config{ClientProfile: p})
+	done := make(chan error, 1)
+	go func() { done <- client.sendAlert(alertIllegalParameter) }()
+	assertPlainAlert(t, peerWire, alertHandshakeFailure)
+	<-done
+}
+
 func TestCertificateRejectedAlert(t *testing.T) {
 	cert, roots := testCertificate(t)
 	for _, scenario := range []struct {
@@ -170,6 +211,7 @@ func TestBadCiphertextAlert(t *testing.T) {
 		wantAlerts int
 	}{
 		{"ChromeFIN", profile.CloseFIN, 1},
+		{"ExplicitRST", profile.CloseRST, 1},
 		{"ExplicitCloseNotify", profile.CloseNotify, 2},
 	} {
 		t.Run(testcase.name, func(t *testing.T) {

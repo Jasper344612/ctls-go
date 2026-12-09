@@ -6,6 +6,7 @@ import (
 )
 
 const (
+	ExtensionPadding             uint16 = 21
 	ExtensionCompressCertificate uint16 = 27
 	ExtensionALPS                uint16 = 17613
 	CertificateCompressionBrotli uint16 = 2
@@ -22,7 +23,14 @@ type ECHGREASEPolicy struct {
 	KDF, AEAD         uint16
 	EncapsulationSize int
 	// PayloadSizes include the AEAD tag and exclude the extension framing.
+	// Chromium 133's BoringSSL setup_ech_grease selects four equally likely
+	// 32-byte buckets (128..224) and adds the AEAD overhead (16 bytes).
 	PayloadSizes []int
+}
+
+type RawExtension struct {
+	Type uint16
+	Data []byte
 }
 
 type ALPSConfig struct {
@@ -47,6 +55,9 @@ type TLSClientProfile struct {
 	CompatibilityExtensions []uint16
 	CertificateCompression  []uint16
 	PSKModes                []uint8
+	// RawExtensions adds caller-supplied extensions to the outer ClientHello.
+	// Duplicate types with built-in or other raw extensions are rejected.
+	RawExtensions []RawExtension
 
 	Alerts         AlertPolicy
 	Close          ClosePolicy
@@ -70,6 +81,10 @@ func (p *TLSClientProfile) Clone() *TLSClientProfile {
 	c.CompatibilityExtensions = slices.Clone(p.CompatibilityExtensions)
 	c.CertificateCompression = slices.Clone(p.CertificateCompression)
 	c.PSKModes = slices.Clone(p.PSKModes)
+	c.RawExtensions = make([]RawExtension, len(p.RawExtensions))
+	for i, ext := range p.RawExtensions {
+		c.RawExtensions[i] = RawExtension{Type: ext.Type, Data: slices.Clone(ext.Data)}
+	}
 	c.Alerts = maps.Clone(p.Alerts)
 	c.Close.ByError = maps.Clone(p.Close.ByError)
 	c.Close.ByAlert = maps.Clone(p.Close.ByAlert)

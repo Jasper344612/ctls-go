@@ -105,12 +105,12 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 			c.echAccepted = true
 
 			if hs.serverHello.encryptedClientHello != nil {
-				c.sendAlert(alertUnsupportedExtension)
+				c.sendProtocolAlert(profile.InvalidExtension, alertUnsupportedExtension)
 				return errors.New("tls: unexpected encrypted client hello extension in server hello despite ECH being accepted")
 			}
 
 			if hs.hello.serverName == "" && hs.serverHello.serverNameAck {
-				c.sendAlert(alertUnsupportedExtension)
+				c.sendProtocolAlert(profile.InvalidExtension, alertUnsupportedExtension)
 				return errors.New("tls: unexpected server_name extension in server hello")
 			}
 		} else {
@@ -167,17 +167,19 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
 	c := hs.c
 
 	if hs.serverHello.supportedVersion == 0 {
-		c.sendAlert(alertMissingExtension)
+		c.sendProtocolAlert(profile.MissingExtension, alertMissingExtension)
 		return errors.New("tls: server selected TLS 1.3 using the legacy version field")
 	}
 
 	if hs.serverHello.supportedVersion != VersionTLS13 {
-		c.sendAlert(alertIllegalParameter)
+		c.sendProtocolAlert(profile.InvalidHelloRetryRequest, alertIllegalParameter)
 		return errors.New("tls: server selected an invalid version after a HelloRetryRequest")
 	}
 
 	if hs.serverHello.vers != VersionTLS12 {
-		c.sendAlert(alertIllegalParameter)
+		// BoringSSL tls13_client.cc:parse_server_hello_tls13 treats fixed
+		// legacy fields as malformed and sends decode_error.
+		c.sendProtocolAlert(profile.MalformedServerHello, alertDecodeError)
 		return errors.New("tls: server sent an incorrect legacy version")
 	}
 
@@ -188,17 +190,17 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
 		len(hs.serverHello.secureRenegotiation) != 0 ||
 		len(hs.serverHello.alpnProtocol) != 0 ||
 		len(hs.serverHello.scts) != 0 {
-		c.sendAlert(alertUnsupportedExtension)
+		c.sendProtocolAlert(profile.InvalidExtension, alertUnsupportedExtension)
 		return errors.New("tls: server sent a ServerHello extension forbidden in TLS 1.3")
 	}
 
 	if !bytes.Equal(hs.hello.sessionId, hs.serverHello.sessionId) {
-		c.sendAlert(alertIllegalParameter)
+		c.sendProtocolAlert(profile.MalformedServerHello, alertDecodeError)
 		return errors.New("tls: server did not echo the legacy session ID")
 	}
 
 	if hs.serverHello.compressionMethod != compressionNone {
-		c.sendAlert(alertDecodeError)
+		c.sendProtocolAlert(profile.MalformedServerHello, alertDecodeError)
 		return errors.New("tls: server sent non-zero legacy TLS compression method")
 	}
 
@@ -294,7 +296,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// cookie, and clients must abort the handshake if the HRR would not result
 	// in any change in the ClientHello.
 	if hs.serverHello.selectedGroup == 0 && hs.serverHello.cookie == nil {
-		c.sendAlert(alertIllegalParameter)
+		c.sendProtocolAlert(profile.InvalidHelloRetryRequest, alertIllegalParameter)
 		return errors.New("tls: server sent an unnecessary HelloRetryRequest message")
 	}
 
@@ -312,13 +314,15 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// share for it this time.
 	if curveID := hs.serverHello.selectedGroup; curveID != 0 {
 		if !slices.Contains(hello.supportedCurves, curveID) {
-			c.sendAlert(alertIllegalParameter)
+			// BoringSSL tls13_client.cc:do_read_hello_retry_request reports
+			// unsupported groups as illegal_parameter.
+			c.sendProtocolAlert(profile.UnsupportedGroup, alertIllegalParameter)
 			return errors.New("tls: server selected unsupported group")
 		}
 		if slices.ContainsFunc(hs.hello.keyShares, func(ks keyShare) bool {
 			return ks.group == curveID
 		}) {
-			c.sendAlert(alertIllegalParameter)
+			c.sendProtocolAlert(profile.InvalidHelloRetryRequest, alertIllegalParameter)
 			return errors.New("tls: server sent an unnecessary HelloRetryRequest key_share")
 		}
 		ke, err := keyExchangeForCurveID(curveID)
@@ -364,6 +368,12 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	if hello.earlyData {
 		hello.earlyData = false
 		c.quicRejectedEarlyData()
+	}
+	if c.hand.Len() != 0 {
+		// BoringSSL tls13_client.cc:do_read_hello_retry_request requires
+		// HRR to end the server flight before sending the retry ClientHello.
+		c.sendAlert(alertUnexpectedMessage)
+		return errors.New("tls: server sent handshake data after HelloRetryRequest")
 	}
 	if err := c.beforeClientHello(hello, hs.keyShareKeys, true); err != nil {
 		return err
@@ -421,7 +431,7 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
 	c := hs.c
 
 	if bytes.Equal(hs.serverHello.random, helloRetryRequestRandom) {
-		c.sendAlert(alertUnexpectedMessage)
+		c.sendProtocolAlert(profile.RepeatedHelloRetryRequest, alertUnexpectedMessage)
 		return errors.New("tls: server sent two HelloRetryRequest messages")
 	}
 
@@ -442,7 +452,7 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
 	if !slices.ContainsFunc(hs.hello.keyShares, func(ks keyShare) bool {
 		return ks.group == hs.serverHello.serverShare.group
 	}) {
-		c.sendAlert(alertIllegalParameter)
+		c.sendProtocolAlert(profile.UnsupportedGroup, alertIllegalParameter)
 		return errors.New("tls: server selected unsupported group")
 	}
 
@@ -678,7 +688,9 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	if (c.config.ClientProfile != nil && !slices.Contains(hs.hello.supportedSignatureAlgorithms, certVerify.signatureAlgorithm)) ||
 		!isSupportedSignatureAlgorithm(certVerify.signatureAlgorithm, supportedSignatureAlgorithms(c.vers, c.vers)) ||
 		!isSupportedSignatureAlgorithm(certVerify.signatureAlgorithm, signatureSchemesForPublicKey(c.vers, c.peerCertificates[0].PublicKey)) {
-		c.sendAlert(alertIllegalParameter)
+		// BoringSSL tls13_client.cc:tls13_process_certificate_verify rejects
+		// an unoffered signature algorithm with illegal_parameter.
+		c.sendProtocolAlert(profile.UnsupportedSignature, alertIllegalParameter)
 		return errors.New("tls: certificate used with invalid signature algorithm")
 	}
 	sigType, sigHash, err := typeAndHashFromSignatureScheme(certVerify.signatureAlgorithm)

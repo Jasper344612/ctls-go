@@ -1,9 +1,8 @@
 package tls
 
 import (
-	"bytes"
+	"crypto/ecdh"
 	"crypto/fips140"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,13 +25,40 @@ type clientHelloProfileWire struct {
 	order             []uint16
 	shuffle           bool
 	shuffleSeed       [32]byte
+	permutation       []uint16
 	leading, trailing uint16
 	alps              profile.ALPSConfig
+	rawExtensions     []profile.RawExtension
+	padding           bool
+	retry             bool
 }
 
 func greaseValue(seed byte) uint16 {
 	v := uint16(seed&0xf0) | 0x0a
 	return v<<8 | v
+}
+
+// bsslExtensionIDs mirrors extensions.cc:kExtensions for the Chromium 133
+// permutation domain. Unknown RawExtensions are added before shuffling.
+var bsslExtensionIDs = []uint16{
+	0, 0xfe0d, 23, 0xff01, 10, 11, 35, 16, 5, 13,
+	13172, 18, 30032, 14, 51, 45, 42, 43, 44, 57,
+	0xffa5, 27, 34, 17613, 17513, 47,
+}
+
+func extensionPermutation(seed [32]byte, raw []profile.RawExtension) []uint16 {
+	ids := slices.Clone(bsslExtensionIDs)
+	for _, ext := range raw {
+		if !slices.Contains(ids, ext.Type) {
+			ids = append(ids, ext.Type)
+		}
+	}
+	rng := rand.New(rand.NewChaCha8(seed))
+	for i := len(ids) - 1; i > 0; i-- {
+		j := int(rng.Uint32() % uint32(i+1))
+		ids[i], ids[j] = ids[j], ids[i]
+	}
+	return ids
 }
 
 func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (clientKeyShares, error) {
@@ -118,15 +144,19 @@ func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (cli
 		}
 	}
 
-	var seed [32]byte
+	var seed, shuffleSeed [32]byte
 	if _, err := io.ReadFull(c.config.rand(), seed[:]); err != nil {
 		return nil, err
 	}
-	random := rand.New(rand.NewChaCha8(seed))
-	wire := &clientHelloProfileWire{
-		alps: p.ALPS, order: p.ExtensionOrder.Order,
-		shuffle: p.ExtensionOrder.Shuffle, shuffleSeed: seed,
+	if _, err := io.ReadFull(c.config.rand(), shuffleSeed[:]); err != nil {
+		return nil, err
 	}
+	wire := &clientHelloProfileWire{
+		alps: p.ALPS, order: slices.Clone(p.ExtensionOrder.Order),
+		shuffle: p.ExtensionOrder.Shuffle, shuffleSeed: shuffleSeed,
+		padding: c.quic == nil, rawExtensions: cloneProfileRawExtensions(p.RawExtensions),
+	}
+	wire.permutation = extensionPermutation(shuffleSeed, wire.rawExtensions)
 
 	if p.GREASE.LeadingExtension {
 		wire.leading = greaseValue(seed[0])
@@ -151,7 +181,14 @@ func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (cli
 	}
 	hello.profileWire = wire
 	if len(p.ECHGREASE.PayloadSizes) != 0 && maxVersion >= VersionTLS13 {
-		ech, err := makeECHGREASE(c.config.rand(), p.ECHGREASE, random.IntN(len(p.ECHGREASE.PayloadSizes)))
+		var choiceBytes [8]byte
+		if _, err := io.ReadFull(c.config.rand(), choiceBytes[:]); err != nil {
+			return nil, err
+		}
+		// BoringSSL encrypted_client_hello.cc:random_size uses a random
+		// size_t modulo the inclusive four-bucket range.
+		choice := int(binary.BigEndian.Uint64(choiceBytes[:]) % uint64(len(p.ECHGREASE.PayloadSizes)))
+		ech, err := makeECHGREASE(c.config.rand(), p.ECHGREASE, choice)
 		if err != nil {
 			return nil, err
 		}
@@ -221,34 +258,54 @@ func profileClientKeyShares(hello *clientHelloMsg, groups []uint16, random io.Re
 }
 
 func makeECHGREASE(r io.Reader, p profile.ECHGREASEPolicy, choice int) ([]byte, error) {
+	if choice < 0 || choice >= len(p.PayloadSizes) {
+		return nil, errors.New("tls: invalid ECH GREASE size choice")
+	}
 	payloadSize := p.PayloadSizes[choice]
-	if p.EncapsulationSize <= 0 || payloadSize <= 0 ||
-		p.EncapsulationSize > 0xffff-10 || payloadSize > 0xffff-10-p.EncapsulationSize {
+	if p.EncapsulationSize != 32 || payloadSize <= 0 ||
+		payloadSize > 0xffff-10-p.EncapsulationSize {
 		return nil, errors.New("tls: invalid ECH GREASE sizes")
 	}
-	entropy := make([]byte, 1+p.EncapsulationSize+payloadSize)
-	if _, err := io.ReadFull(r, entropy); err != nil {
+	var configID [1]byte
+	if _, err := io.ReadFull(r, configID[:]); err != nil {
+		return nil, err
+	}
+	// BoringSSL encrypted_client_hello.cc:setup_ech_grease emits an
+	// X25519 public key, not arbitrary 32-byte payload data.
+	encKey, err := ecdh.X25519().GenerateKey(r)
+	if err != nil {
+		return nil, err
+	}
+	payload := make([]byte, payloadSize)
+	if _, err := io.ReadFull(r, payload); err != nil {
 		return nil, err
 	}
 	var b cryptobyte.Builder
 	b.AddUint8(uint8(outerECHExt))
 	b.AddUint16(p.KDF)
 	b.AddUint16(p.AEAD)
-	b.AddUint8(entropy[0])
+	b.AddUint8(configID[0])
 	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-		b.AddBytes(entropy[1 : 1+p.EncapsulationSize])
+		b.AddBytes(encKey.PublicKey().Bytes())
 	})
 	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-		b.AddBytes(entropy[1+p.EncapsulationSize:])
+		b.AddBytes(payload)
 	})
 	return b.Bytes()
 }
 
-func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []uint16) ([]byte, error) {
+func cloneProfileRawExtensions(in []profile.RawExtension) []profile.RawExtension {
+	out := make([]profile.RawExtension, len(in))
+	for i, ext := range in {
+		out[i] = profile.RawExtension{Type: ext.Type, Data: slices.Clone(ext.Data)}
+	}
+	return out
+}
+
+func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []uint16, headerLen int) ([]byte, error) {
 	type extension struct {
 		id   uint16
 		data []byte
-		rank [sha256.Size]byte
 	}
 
 	var extensions []extension
@@ -266,11 +323,14 @@ func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []
 				b.AddUint16(algorithm)
 			}
 		})
-		encoded, err := b.Bytes()
+		data, err := b.Bytes()
 		if err != nil {
 			return nil, err
 		}
-		extensions = append(extensions, extension{id: extensionCompressCertificate, data: encoded})
+		extensions = append(extensions, extension{id: extensionCompressCertificate, data: data})
+	}
+	for _, raw := range w.rawExtensions {
+		extensions = append(extensions, extension{id: raw.Type, data: slices.Clone(raw.Data)})
 	}
 	if len(w.alps.Protocols) > 0 {
 		if w.alps.CodePoint == 0 || w.alps.CodePoint == extensionPreSharedKey ||
@@ -286,31 +346,62 @@ func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []
 				})
 			}
 		})
-		encoded, err := b.Bytes()
+		data, err := b.Bytes()
 		if err != nil {
 			return nil, err
 		}
-		extensions = append(extensions, extension{id: w.alps.CodePoint, data: encoded})
+		extensions = append(extensions, extension{id: w.alps.CodePoint, data: data})
+	}
+	seen := make(map[uint16]bool, len(extensions)+2)
+	for _, ext := range extensions {
+		if seen[ext.id] {
+			return nil, fmt.Errorf("tls: duplicate ClientHello extension %d", ext.id)
+		}
+		seen[ext.id] = true
+	}
+	if w.padding && seen[profile.ExtensionPadding] {
+		return nil, errors.New("tls: raw padding extension conflicts with automatic padding")
+	}
+	if w.leading != 0 && (seen[w.leading] || w.leading == extensionPreSharedKey) {
+		return nil, errors.New("tls: leading GREASE extension conflicts with another extension")
+	}
+	if w.trailing != 0 && (seen[w.trailing] || w.trailing == extensionPreSharedKey || w.trailing == w.leading) {
+		return nil, errors.New("tls: trailing GREASE extension conflicts with another extension")
 	}
 
 	var b cryptobyte.Builder
+	encodedLen := 0
+	lastWasEmpty := false
 	write := func(id uint16, data []byte) {
 		b.AddUint16(id)
 		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(data) })
+		encodedLen += 4 + len(data)
+		lastWasEmpty = len(data) == 0
 	}
 	if w.leading != 0 {
 		write(w.leading, nil)
 	}
 	if w.shuffle {
-		// Assign a stable random rank to each extension. An HRR can add
-		// Cookie or omit PSK without changing the relative order of the rest.
-		var input [34]byte
-		copy(input[:32], w.shuffleSeed[:])
-		for i := range extensions {
-			binary.BigEndian.PutUint16(input[32:], extensions[i].id)
-			extensions[i].rank = sha256.Sum256(input[:])
+		// Keep the full registry permutation across HRR, including extensions
+		// only introduced by the retry (e.g. cookie).
+		remaining := make(map[uint16]extension, len(extensions))
+		for _, ext := range extensions {
+			remaining[ext.id] = ext
 		}
-		slices.SortFunc(extensions, func(a, b extension) int { return bytes.Compare(a.rank[:], b.rank[:]) })
+		ordered := make([]extension, 0, len(extensions))
+		for _, id := range w.permutation {
+			if ext, ok := remaining[id]; ok {
+				ordered = append(ordered, ext)
+				delete(remaining, id)
+			}
+		}
+		for _, ext := range extensions {
+			if _, ok := remaining[ext.id]; ok {
+				ordered = append(ordered, ext)
+				delete(remaining, ext.id)
+			}
+		}
+		extensions = ordered
 	} else {
 		for _, id := range w.order {
 			if id == extensionPreSharedKey {
@@ -337,8 +428,42 @@ func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []
 	if w.trailing != 0 {
 		write(w.trailing, []byte{0})
 	}
+
+	if w.padding && !w.retry {
+		paddingLen := 0
+		currentLen := headerLen + encodedLen + extensionWireLen(psk)
+		// Match extensions.cc:ssl_add_clienthello_tlsext, including its
+		// non-empty final-extension workaround when there is no PSK.
+		if lastWasEmpty && len(psk) == 0 {
+			paddingLen = 1
+			currentLen += 5
+		}
+		if currentLen > 0xff && currentLen < 0x200 {
+			if paddingLen != 0 {
+				currentLen -= 5
+			}
+			paddingLen = 0x200 - currentLen
+			if paddingLen >= 5 {
+				paddingLen -= 4
+			} else {
+				paddingLen = 1
+			}
+		}
+		if paddingLen != 0 {
+			write(profile.ExtensionPadding, make([]byte, paddingLen))
+		}
+	}
 	if psk != nil {
+		// BoringSSL extensions.cc:ssl_add_clienthello_tlsext always places
+		// pre_shared_key after padding and every other extension.
 		write(extensionPreSharedKey, psk)
 	}
 	return b.Bytes()
+}
+
+func extensionWireLen(data []byte) int {
+	if data == nil {
+		return 0
+	}
+	return 4 + len(data)
 }

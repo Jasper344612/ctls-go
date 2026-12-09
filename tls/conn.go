@@ -858,8 +858,29 @@ func (c *Conn) writeAlertLocked(err alert) error {
 	return writeErr
 }
 
+func alertPolicyKind(code alert) profile.ErrorKind {
+	switch code {
+	case alertBadRecordMAC:
+		return profile.BadCiphertext
+	case alertProtocolVersion:
+		return profile.UnsupportedVersion
+	case alertMissingExtension:
+		return profile.MissingExtension
+	case alertUnsupportedExtension:
+		return profile.InvalidExtension
+	case alertIllegalParameter:
+		return profile.GenericAlertIllegalParameter
+	case alertDecodeError:
+		return profile.GenericAlertDecodeError
+	case alertUnexpectedMessage:
+		return profile.GenericAlertUnexpectedMessage
+	default:
+		return 0
+	}
+}
+
 func (c *Conn) sendAlertLocked(err alert) error {
-	return c.sendProtocolAlertLocked(0, err)
+	return c.sendProtocolAlertLocked(alertPolicyKind(err), err)
 }
 
 // sendAlert sends a TLS alert message.

@@ -12,13 +12,27 @@ const (
 	UnsolicitedALPN
 	DuplicateExtension
 	BadCiphertext
+	UnsupportedVersion
+	UnsupportedGroup
+	UnsupportedSignature
+	InvalidExtension
+	InvalidHelloRetryRequest
+	RepeatedHelloRetryRequest
+	MissingExtension
+	GenericAlertIllegalParameter
+	GenericAlertDecodeError
+	GenericAlertUnexpectedMessage
 )
 
 const (
-	AlertBadRecordMAC       uint8 = 20
-	AlertCertificateUnknown uint8 = 46
-	AlertIllegalParameter   uint8 = 47
-	AlertDecodeError        uint8 = 50
+	AlertUnexpectedMessage    uint8 = 10
+	AlertBadRecordMAC         uint8 = 20
+	AlertCertificateUnknown   uint8 = 46
+	AlertIllegalParameter     uint8 = 47
+	AlertDecodeError          uint8 = 50
+	AlertProtocolVersion      uint8 = 70
+	AlertMissingExtension     uint8 = 109
+	AlertUnsupportedExtension uint8 = 110
 )
 
 // AlertPolicy overrides the wire alert sent for a protocol failure.
@@ -37,7 +51,9 @@ const (
 	CloseNotify
 )
 
-// ClosePolicy selects a close action, preferring ByError over ByAlert.
+// ClosePolicy selects transport teardown after an alert, preferring ByError
+// over ByAlert. BoringSSL ssl_lib.cc controls TLS close_notify, not TCP FIN/RST;
+// transport actions here are explicit profile behavior.
 type ClosePolicy struct {
 	ByError map[ErrorKind]CloseAction
 	ByAlert map[uint8]CloseAction

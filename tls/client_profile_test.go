@@ -3,6 +3,7 @@ package tls
 import (
 	"bytes"
 	"crypto/sha256"
+	"ctls/profile"
 	"ctls/profile/chrome"
 	"encoding/json"
 	"fmt"
@@ -71,6 +72,9 @@ func TestChrome133ClientHello(t *testing.T) {
 		}
 	}
 
+	// BoringSSL encrypted_client_hello.cc:setup_ech_grease has four
+	// 32-byte buckets plus a 16-byte AEAD tag; captures cover only three.
+	wantECHLengths := map[int]bool{186: true, 218: true, 250: true, 282: true}
 	// Seed the shuffle reproducibly, while driving the production constructor.
 	orders := make(map[string]bool)
 	seenLengths := make(map[int]bool)
@@ -125,7 +129,7 @@ func TestChrome133ClientHello(t *testing.T) {
 		ech := extensions[extensionEncryptedClientHello]
 		typ, suite, _, enc, payload, err := parseECHExt(ech)
 		if err != nil || typ != outerECHExt || suite.KDFID != 1 || suite.AEADID != 1 ||
-			len(enc) != 32 || len(payload) != len(ech)-42 || !echLengths[len(ech)] {
+			len(enc) != 32 || len(payload) != len(ech)-42 || !wantECHLengths[len(ech)] {
 			t.Fatalf("ECH GREASE shape differs from capture: length=%d KDF=%d AEAD=%d enc=%d payload=%d err=%v",
 				len(ech), suite.KDFID, suite.AEADID, len(enc), len(payload), err)
 		}
@@ -139,8 +143,97 @@ func TestChrome133ClientHello(t *testing.T) {
 		orders[fmt.Sprint(withoutGREASE(order))] = true
 		seenLengths[len(ech)] = true
 	}
-	if len(orders) < 2 || len(seenLengths) != len(echLengths) {
-		t.Fatalf("shuffle covered %d orders, ECH covered %v, want %v", len(orders), seenLengths, echLengths)
+	if len(orders) < 2 || len(seenLengths) != len(wantECHLengths) {
+		t.Fatalf("shuffle covered %d orders, ECH covered %v, want all four C++ buckets %v (captures saw %v)",
+			len(orders), seenLengths, wantECHLengths, echLengths)
+	}
+	for length := range wantECHLengths {
+		if !seenLengths[length] {
+			t.Fatalf("ECH GREASE length %d was not generated", length)
+		}
+	}
+}
+
+func TestRawClientHelloExtension(t *testing.T) {
+	p := chrome.V133()
+	p.ECHGREASE = profile.ECHGREASEPolicy{}
+	p.RawExtensions = []profile.RawExtension{{Type: 0xca34, Data: []byte{1, 2, 3}}}
+	cloned := p.Clone()
+	cloned.RawExtensions[0].Data[0] = 9
+	if p.RawExtensions[0].Data[0] != 1 {
+		t.Fatal("TLSClientProfile.Clone did not deep-copy raw extension data")
+	}
+
+	c := Client(nil, &Config{ServerName: testServerName, ClientProfile: p, Rand: repeatByteReader(7)})
+	hello, _, _, err := c.makeClientHello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := hello.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	extensions, _ := helloExtensions(t, raw)
+	if !bytes.Equal(extensions[0xca34], []byte{1, 2, 3}) {
+		t.Fatalf("raw extension = %x, want 010203", extensions[0xca34])
+	}
+}
+
+func TestBoringSSLExtensionPaddingBoundaries(t *testing.T) {
+	var encoded cryptobyte.Builder
+	encoded.AddUint16(0xca34)
+	encoded.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddUint8(0) })
+	input, err := encoded.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ length, want int }{
+		{255, 255}, {256, 512}, {507, 512},
+		// BoringSSL adds a one-byte minimum padding body when fewer than
+		// five bytes remain, so the final record is 513..516 bytes.
+		{508, 513}, {511, 516}, {512, 512},
+	} {
+		wire := &clientHelloProfileWire{padding: true}
+		got, err := wire.marshalExtensions(input, nil, tc.length-len(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got)+tc.length-len(input) != tc.want {
+			t.Fatalf("ClientHello length %d => %d, want %d", tc.length,
+				len(got)+tc.length-len(input), tc.want)
+		}
+		var sawPadding bool
+		for extensions := cryptobyte.String(got); !extensions.Empty(); {
+			var id uint16
+			var data []byte
+			if !extensions.ReadUint16(&id) || !readUint16LengthPrefixed(&extensions, &data) {
+				t.Fatal("invalid extension framing")
+			}
+			if id == 21 {
+				sawPadding = true
+				for _, b := range data {
+					if b != 0 {
+						t.Fatal("padding extension contains non-zero data")
+					}
+				}
+			}
+		}
+		wantPadding := tc.length > 255 && tc.length < 512
+		if sawPadding != wantPadding {
+			t.Fatalf("length %d padding present=%v, want %v", tc.length, sawPadding, wantPadding)
+		}
+	}
+
+	// BoringSSL extensions.cc:ssl_add_clienthello_tlsext suppresses this
+	// compatibility padding after HelloRetryRequest.
+	retryWire := &clientHelloProfileWire{padding: true, retry: true}
+	retry, err := retryWire.marshalExtensions(input, nil, 256-len(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(retry) != len(input) {
+		t.Fatalf("HRR ClientHello got %d extension bytes, want unchanged %d", len(retry), len(input))
 	}
 }
 

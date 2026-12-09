@@ -350,7 +350,11 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 
 	if !echInner && m.profileWire != nil {
-		extBytes, err = m.profileWire.marshalExtensions(extBytes, m.certificateCompression)
+		// BoringSSL extensions.cc:ssl_add_clienthello_tlsext receives the
+		// ClientHello length through the extension-vector prefix.
+		headerLen := 4 + 2 + 32 + 1 + len(m.sessionId) + 2 + 2*len(m.cipherSuites) +
+			1 + len(m.compressionMethods) + 2
+		extBytes, err = m.profileWire.marshalExtensions(extBytes, m.certificateCompression, headerLen)
 		if err != nil {
 			return nil, err
 		}

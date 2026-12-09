@@ -5,11 +5,10 @@ import (
 	"ctls/profile"
 	"ctls/profile/chrome"
 	"io"
-	"slices"
 	"testing"
 )
 
-func TestDynamicRecordSizingAndFinalFlight(t *testing.T) {
+func TestChromiumRecordSizingAndFinalFlight(t *testing.T) {
 	cert, roots := testCertificate(t)
 	for _, mode := range []profile.FlightMode{profile.FlightCoalesced, profile.FlightSeparate} {
 		clientWire, serverWire := testWire(t, false)
@@ -46,14 +45,23 @@ func TestDynamicRecordSizingAndFinalFlight(t *testing.T) {
 		for _, record := range records {
 			sizes = append(sizes, len(record)-recordHeaderLen-17)
 		}
-		wantPrefix := []int{1369, 2738, 4107, 5476, 6845, 8214, 9583, 10952, 12321, 13690, 15059, 16384, 16384}
-		if len(sizes) <= len(wantPrefix) || !slices.Equal(sizes[:len(wantPrefix)], wantPrefix) {
-			t.Fatalf("record sizes = %v, want prefix %v", sizes, wantPrefix)
+		if len(sizes) != 10 {
+			t.Fatalf("application data used %d TLS records, want 10", len(sizes))
 		}
-		for _, size := range sizes[len(wantPrefix) : len(sizes)-1] {
+		for i, size := range sizes {
 			if size != maxPlaintext {
-				t.Fatalf("record after ramp-up = %d, want %d", size, maxPlaintext)
+				t.Fatalf("record %d payload = %d, want BoringSSL limit %d", i, size, maxPlaintext)
 			}
+		}
+	}
+}
+
+func TestChromeRecordSizingHasNoAdaptiveOrIdleState(t *testing.T) {
+	policy := chrome.V133().RecordSizing
+	s := recordSizer{records: 100, bytesSent: 1 << 20}
+	for i := 0; i < 3; i++ {
+		if got := s.next(policy); got != maxPlaintext {
+			t.Fatalf("record %d payload = %d, want fixed BoringSSL maximum %d", i, got, maxPlaintext)
 		}
 	}
 }

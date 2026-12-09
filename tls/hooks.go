@@ -29,6 +29,9 @@ type ClientHelloKeyShare struct {
 }
 
 func (c *Conn) beforeClientHello(hello *clientHelloMsg, keys clientKeyShares, retry bool) error {
+	if hello.profileWire != nil {
+		hello.profileWire.retry = retry
+	}
 	hook := c.config.BeforeClientHelloMarshal
 	if hook == nil {
 		return nil
