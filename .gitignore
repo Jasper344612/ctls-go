@@ -1,0 +1,9 @@
+# Local browser binaries, caches and sensitive capture artifacts
+.cache/
+*.keys
+*.keylog
+*.pem
+*.key
+*.trace.tmp
+/tmp/
+.DS_Store
