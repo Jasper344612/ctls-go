@@ -1,4 +1,5 @@
-# Local browser binaries, caches and sensitive capture artifacts
+# Local planning docs, browser binaries, caches and sensitive capture artifacts
+PROJECT.md
 .cache/
 *.keys
 *.keylog

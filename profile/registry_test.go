@@ -1,0 +1,105 @@
+package profile_test
+
+import (
+	"ctls/profile"
+	"ctls/profile/chrome"
+	"ctls/profile/nginx"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+)
+
+func TestRegistryCloneIsolation(t *testing.T) {
+	var registry profile.Registry
+	original := profile.Profile{ID: chrome.V133ID, Client: chrome.V133(), Server: nginx.V131OpenSSL35()}
+	if err := registry.Register(original); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(original); err == nil {
+		t.Fatal("duplicate registration succeeded")
+	}
+	for _, invalid := range []profile.Profile{{ID: "chrome//133", Client: original.Client}, {ID: "chrome/133"}} {
+		if err := registry.Register(invalid); err == nil {
+			t.Fatalf("registered invalid profile %+v", invalid)
+		}
+	}
+
+	update := func(p profile.Profile) {
+		p.Client.CipherSuites[0] = 0
+		p.Client.ALPN[0] = "test"
+		p.Client.ECHGREASE.PayloadSizes[0] = 0
+		p.Client.ALPS.Protocols[0] = "test"
+		p.Client.ExtensionOrder.Order[0] = 123
+		p.Client.Alerts[profile.CertificateRejected] = 120
+		p.Client.Close.ByAlert[46] = profile.CloseRST
+		p.Server.PSKModes[0] = 0
+		p.Server.Close.ByAlert[20] = profile.CloseNotify
+	}
+	update(original)
+	copy, ok := registry.Get(chrome.V133ID)
+	if !ok {
+		t.Fatal("profile is missing")
+	}
+	update(copy.Clone())
+
+	wantClient, wantServer := chrome.V133(), nginx.V131OpenSSL35()
+	for _, p := range []profile.Profile{copy, mustGet(t, &registry, chrome.V133ID)} {
+		if p.Client.CipherSuites[0] != wantClient.CipherSuites[0] ||
+			p.Client.ALPN[0] != wantClient.ALPN[0] ||
+			p.Client.ECHGREASE.PayloadSizes[0] != wantClient.ECHGREASE.PayloadSizes[0] ||
+			p.Client.ALPS.Protocols[0] != wantClient.ALPS.Protocols[0] ||
+			p.Client.ExtensionOrder.Order[0] != wantClient.ExtensionOrder.Order[0] ||
+			p.Client.Alerts[profile.CertificateRejected] != profile.AlertCertificateUnknown ||
+			p.Client.Close.ByAlert[46] != profile.CloseFIN ||
+			p.Server.PSKModes[0] != wantServer.PSKModes[0] ||
+			p.Server.Close.ByAlert[20] != profile.CloseFIN {
+			t.Fatal("a clone mutated the registered profile")
+		}
+	}
+	update(copy)
+	if mustGet(t, &registry, chrome.V133ID).Client.ALPN[0] != "h2" {
+		t.Fatal("Get returned mutable registry state")
+	}
+
+	if _, ok := registry.Get("chrome/158"); ok {
+		t.Fatal("unregistered profile was found")
+	}
+	for _, id := range []string{chrome.V133ID, nginx.V131OpenSSL35ID} {
+		if _, ok := profile.Get(id); !ok {
+			t.Fatalf("built-in %q was not registered by its family", id)
+		}
+	}
+}
+
+func mustGet(t *testing.T, r *profile.Registry, id string) profile.Profile {
+	t.Helper()
+	p, ok := r.Get(id)
+	if !ok {
+		t.Fatalf("profile %s is missing", id)
+	}
+	return p
+}
+
+func TestRegistryConcurrentUse(t *testing.T) {
+	var registry profile.Registry
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			p := profile.Profile{ID: fmt.Sprintf("test/%02d", i), Client: chrome.V133()}
+			if err := registry.Register(p); err != nil {
+				t.Error(err)
+			}
+			if _, ok := registry.Get(p.ID); !ok {
+				t.Errorf("registered profile %q was not found", p.ID)
+			}
+			if !slices.IsSorted(registry.List()) {
+				t.Error("List returned unsorted IDs")
+			}
+		})
+	}
+	wg.Wait()
+	if got := len(registry.List()); got != 32 {
+		t.Fatalf("List contains %d profiles, want 32", got)
+	}
+}
