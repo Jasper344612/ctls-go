@@ -41,5 +41,7 @@ func common() *profile.TLSClientProfile {
 			FinalFlight: profile.FlightCoalesced,
 		},
 		ExtensionOrder: profile.ExtensionOrderPolicy{Shuffle: true},
+		// Ref: boringssl/ssl/tls13_both.cc:tls13_add_key_update and s3_pkt.cc:do_tls_write.
+		KeyUpdate: profile.KeyUpdatePolicy{DeferResponseUntilWrite: true},
 	}
 }

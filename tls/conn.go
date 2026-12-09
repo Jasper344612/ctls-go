@@ -105,8 +105,9 @@ type Conn struct {
 	clientProtocol string
 
 	// input/output
-	in, out        halfConn
-	rawInput       bytes.Buffer // raw input, starting with a record header
+	in, out          halfConn
+	keyUpdatePending bool         // protected by out.Mutex; flushed on next Write per BoringSSL
+	rawInput         bytes.Buffer // raw input, starting with a record header
 	input          bytes.Reader // application data waiting to be read, from rawInput.Next
 	hand           bytes.Buffer // handshake data waiting to be read
 	buffering      bool         // whether records are buffered in sendBuf
@@ -1285,6 +1286,10 @@ func (c *Conn) Write(b []byte) (int, error) {
 		return 0, errShutdown
 	}
 
+	if err := c.flushPendingKeyUpdateLocked(); err != nil {
+		return 0, c.out.setErrorLocked(err)
+	}
+
 	// TLS 1.0 is susceptible to a chosen-plaintext
 	// attack when using block mode ciphers due to predictable IVs.
 	// This can be prevented by splitting each Application Data
@@ -1398,12 +1403,19 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
 
 	if keyUpdate.updateRequested {
 		c.out.Lock()
-		defer c.out.Unlock()
-
-		if err := c.writeKeyUpdateLocked(cipherSuite, false); err != nil {
-			// Surface the error at the next write.
-			c.out.setErrorLocked(err)
-			return nil
+		if c.deferKeyUpdateResponse() {
+			c.keyUpdatePending = true
+			c.out.Unlock()
+		} else {
+			err := c.writeKeyUpdateLocked(cipherSuite, false)
+			c.out.Unlock()
+			if err != nil {
+				// Surface the error at the next write.
+				c.out.Lock()
+				c.out.setErrorLocked(err)
+				c.out.Unlock()
+				return nil
+			}
 		}
 	}
 

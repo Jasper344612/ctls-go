@@ -28,7 +28,25 @@ func (c *Conn) SendKeyUpdate(requestPeer bool) error {
 	if c.vers != VersionTLS13 || c.quic != nil || suite == nil {
 		return errors.New("tls: KeyUpdate requires a TLS 1.3 stream connection")
 	}
+	c.keyUpdatePending = false
 	return c.out.setErrorLocked(c.writeKeyUpdateLocked(suite, requestPeer))
+}
+
+func (c *Conn) deferKeyUpdateResponse() bool {
+	return c.isClient && c.config != nil && c.config.ClientProfile != nil &&
+		c.config.ClientProfile.KeyUpdate.DeferResponseUntilWrite
+}
+
+func (c *Conn) flushPendingKeyUpdateLocked() error {
+	if !c.keyUpdatePending {
+		return nil
+	}
+	c.keyUpdatePending = false
+	suite := cipherSuiteTLS13ByID(c.cipherSuite)
+	if c.vers != VersionTLS13 || c.quic != nil || suite == nil {
+		return nil
+	}
+	return c.writeKeyUpdateLocked(suite, false)
 }
 
 func (c *Conn) writeKeyUpdateLocked(suite *cipherSuiteTLS13, requestPeer bool) error {

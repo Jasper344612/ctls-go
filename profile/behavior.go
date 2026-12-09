@@ -96,3 +96,9 @@ type TicketPolicy struct {
 	Count    int
 	Lifetime time.Duration
 }
+
+// KeyUpdatePolicy controls when a TLS 1.3 KeyUpdate response is flushed.
+// Ref: boringssl/ssl/tls13_both.cc:tls13_add_key_update and s3_pkt.cc:do_tls_write.
+type KeyUpdatePolicy struct {
+	DeferResponseUntilWrite bool
+}

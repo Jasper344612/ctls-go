@@ -63,6 +63,7 @@ type TLSClientProfile struct {
 	Close          ClosePolicy
 	RecordSizing   RecordSizingPolicy
 	ExtensionOrder ExtensionOrderPolicy
+	KeyUpdate      KeyUpdatePolicy
 }
 
 func (p *TLSClientProfile) Clone() *TLSClientProfile {
