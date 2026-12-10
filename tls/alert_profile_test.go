@@ -162,7 +162,7 @@ func TestUnsolicitedALPNAlert(t *testing.T) {
 
 func TestDuplicateExtensionAlert(t *testing.T) {
 	clientWire, serverWire := testWire(t, false)
-	server := Server(serverWire, &Config{ServerProfile: nginx.V131OpenSSL35()})
+	server := Server(serverWire, &Config{ServerProfile: nginx.V130OpenSSL35()})
 	peerErr := make(chan error, 1)
 	go func() { peerErr <- server.Handshake() }()
 	// Write a minimal Hello containing two occurrences of the same extension.

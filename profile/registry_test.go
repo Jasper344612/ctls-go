@@ -138,3 +138,32 @@ func TestRegistryConcurrentUse(t *testing.T) {
 		t.Fatalf("List contains %d profiles, want 32", got)
 	}
 }
+
+func TestNginxServerFamily(t *testing.T) {
+	stable, ok := profile.Get(nginx.V130OpenSSL35ID)
+	if !ok || stable.Server == nil || stable.H2Server == nil || stable.HTTP1Server == nil {
+		t.Fatal("stable profile is missing a server component")
+	}
+	mainline, ok := profile.Get(nginx.V131OpenSSL35ID)
+	if !ok || !reflect.DeepEqual(stable.Server, mainline.Server) || !reflect.DeepEqual(stable.H2Server, mainline.H2Server) {
+		t.Fatal("Nginx family does not share the TLS and HTTP/2 baseline")
+	}
+	copy := stable.Clone()
+	copy.Server.PreferredTLS12Ciphers[0] = 0
+	copy.Server.TLS13CipherSuites[0] = 0
+	copy.Server.Alerts[profile.BadCiphertext] = 47
+	copy.Server.Close.ByAlert[20] = profile.CloseNotify
+	copy.H2Server.InitialSettings[0].Value = 0
+	copy.HTTP1Server.HeaderOrder[0] = "Custom"
+	delete(copy.HTTP1Server.ErrorPages, 497)
+	fresh, _ := profile.Get(nginx.V130OpenSSL35ID)
+	if !reflect.DeepEqual(stable, fresh) || reflect.DeepEqual(copy, fresh) {
+		t.Fatal("mutating a clone affected the profile")
+	}
+	stable.HTTP1Server.HeaderOrder[0] = "Again"
+	again, _ := profile.Get(nginx.V130OpenSSL35ID)
+	if !reflect.DeepEqual(again, fresh) || mainline.HTTP1Server.ServerHeader != "nginx/1.31.10" ||
+		fresh.HTTP1Server.ServerHeader != "nginx/1.30.9" {
+		t.Fatal("wrong or aliased HTTP server profile")
+	}
+}

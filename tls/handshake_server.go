@@ -5,6 +5,8 @@
 package tls
 
 import (
+	"ctls/profile"
+
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -18,6 +20,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"time"
 )
 
@@ -401,11 +404,18 @@ func supportsECDHE(c *Config, version uint16, supportedCurves []CurveID, support
 func (hs *serverHandshakeState) pickCipherSuite() error {
 	c := hs.c
 
-	preferenceList := c.config.serverCipherSuites(peerPrefersAESGCM(hs.clientHello.cipherSuites))
+	preferenceList := c.config.serverCipherSuites(hs.clientHello.cipherSuites, peerPrefersAESGCM(hs.clientHello.cipherSuites))
 
 	hs.suite = selectCipherSuite(preferenceList, hs.clientHello.cipherSuites, hs.cipherSuiteOk)
 	if hs.suite == nil {
-		c.sendAlert(alertHandshakeFailure)
+		kind := profile.UnsupportedCipher
+		if !hs.ecdheOk && slices.ContainsFunc(preferenceList, func(id uint16) bool {
+			suite := cipherSuiteByID(id)
+			return suite != nil && suite.flags&suiteECDHE != 0 && slices.Contains(hs.clientHello.cipherSuites, id)
+		}) {
+			kind = profile.UnsupportedGroup
+		}
+		c.sendProtocolAlert(kind, alertHandshakeFailure)
 		return fmt.Errorf("tls: no cipher suite supported by both client and server; client offered: %x",
 			hs.clientHello.cipherSuites)
 	}
@@ -476,11 +486,13 @@ func (hs *serverHandshakeState) checkForResumption() error {
 		sessionState = ss
 	}
 
-	// TLS 1.2 tickets don't natively have a lifetime, but we want to avoid
-	// re-wrapping the same master secret in different tickets over and over for
-	// too long, weakening forward secrecy.
+	// Avoid repeatedly re-wrapping a master secret beyond the session timeout.
+	lifetime := c.config.serverTicketLifetime()
+	if lifetime <= 0 {
+		lifetime = maxSessionTicketLifetime
+	}
 	createdAt := time.Unix(int64(sessionState.createdAt), 0)
-	if c.config.time().Sub(createdAt) > maxSessionTicketLifetime {
+	if c.config.time().Sub(createdAt) >= lifetime {
 		return nil
 	}
 
@@ -503,7 +515,7 @@ func (hs *serverHandshakeState) checkForResumption() error {
 
 	// Check that we also support the ciphersuite from the session.
 	suite := selectCipherSuite([]uint16{sessionState.cipherSuite},
-		c.config.serverCipherSuites(false), hs.cipherSuiteOk)
+		c.config.serverCipherSuites(nil, false), hs.cipherSuiteOk)
 	if suite == nil {
 		return nil
 	}
@@ -885,6 +897,9 @@ func (hs *serverHandshakeState) sendSessionTicket() error {
 
 	c := hs.c
 	m := new(newSessionTicketMsg)
+	if c.config.ServerProfile != nil {
+		m.lifetimeHint = uint32(c.config.serverTicketLifetime() / time.Second)
+	}
 
 	state := c.sessionState()
 	state.secret = hs.masterSecret

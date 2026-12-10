@@ -124,7 +124,7 @@ func TestTLSFacade(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg, roots := certificate(t)
 			rawClient, rawServer := pipe(t)
-			server, err := ctls.Server(rawServer, ctls.WithTLSConfig(cfg), ctls.WithProfile("nginx/1.31-openssl3.5"), ctls.WithALPN("http/1.1"))
+			server, err := ctls.TLSServer(rawServer, ctls.WithTLSConfig(cfg), ctls.WithProfile("nginx/1.31-openssl3.5"), ctls.WithALPN("http/1.1"))
 			check(t, err)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -307,7 +307,7 @@ func TestHTTPTransportRenegotiatesOnNewConnection(t *testing.T) {
 
 func serveHTTP(raw net.Conn, cfg *tls.Config, alpn []string, closeFirst bool) {
 	defer raw.Close()
-	server, err := ctls.Server(raw, ctls.WithTLSConfig(cfg), ctls.WithALPN(alpn...))
+	server, err := ctls.TLSServer(raw, ctls.WithTLSConfig(cfg), ctls.WithALPN(alpn...))
 	if err != nil || server.Handshake() != nil {
 		return
 	}

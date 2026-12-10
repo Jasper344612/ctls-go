@@ -5,6 +5,8 @@
 package tls
 
 import (
+	"ctls/profile"
+
 	"bytes"
 	"context"
 	"crypto"
@@ -97,6 +99,11 @@ func (hs *serverHandshakeStateTLS13) handshake() error {
 	if err := hs.readClientFinished(); err != nil {
 		return err
 	}
+	if p := c.config.ServerProfile; p != nil && p.Tickets.AfterClientFinished {
+		if err := hs.sendSessionTickets(); err != nil {
+			return err
+		}
+	}
 
 	c.isHandshakeComplete.Store(true)
 
@@ -182,14 +189,14 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	if fips140.Enabled() {
 		preferenceList = allowedCipherSuitesTLS13FIPS
 	}
-	for _, suiteID := range c.config.serverTLS13CipherSuites(preferenceList) {
+	for _, suiteID := range c.config.serverTLS13CipherSuites(preferenceList, hs.clientHello.cipherSuites) {
 		hs.suite = mutualCipherSuiteTLS13(hs.clientHello.cipherSuites, suiteID)
 		if hs.suite != nil {
 			break
 		}
 	}
 	if hs.suite == nil {
-		c.sendAlert(alertHandshakeFailure)
+		c.sendProtocolAlert(profile.UnsupportedCipher, alertHandshakeFailure)
 		return fmt.Errorf("tls: no cipher suite supported by both client and server; client offered: %x",
 			hs.clientHello.cipherSuites)
 	}
@@ -210,7 +217,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 		return !slices.Contains(hs.clientHello.supportedCurves, group)
 	})
 	if len(preferredGroups) == 0 {
-		c.sendAlert(alertHandshakeFailure)
+		c.sendProtocolAlert(profile.UnsupportedGroup, alertHandshakeFailure)
 		return errors.New("tls: no key exchanges supported by both client and server")
 	}
 	hasKeyShare := func(group CurveID) bool {
@@ -944,7 +951,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
 	// precompute the client finished and roll the transcript forward to send
 	// session tickets in our first flight.
 	if !hs.requestClientCert() {
-		if err := hs.sendSessionTickets(); err != nil {
+		if err := hs.prepareSessionTickets(); err != nil {
 			return err
 		}
 	}
@@ -966,7 +973,7 @@ func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
 	return hs.c.config.serverAcceptsDHEPSK() && slices.Contains(hs.clientHello.pskModes, pskModeDHE)
 }
 
-func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
+func (hs *serverHandshakeStateTLS13) prepareSessionTickets() error {
 	c := hs.c
 
 	hs.clientFinished = hs.suite.finishedHash(c.in.trafficSecret, hs.transcript)
@@ -978,13 +985,23 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
 	}
 
 	c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
+	if p := c.config.ServerProfile; p != nil && p.Tickets.AfterClientFinished {
+		return nil
+	}
+	return hs.sendSessionTickets()
+}
 
+func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
+	c := hs.c
 	if !hs.shouldSendSessionTickets() {
 		return nil
 	}
 	count := 1
 	if p := c.config.ServerProfile; p != nil {
 		count = p.Tickets.Count
+		if hs.usingPSK && p.Tickets.LimitResumedTickets {
+			count = p.Tickets.ResumeCount
+		}
 	}
 	if c.config.serverTicketLifetime() < time.Second {
 		return nil
@@ -1140,11 +1157,7 @@ func (hs *serverHandshakeStateTLS13) readClientCertificate() error {
 
 	// If we waited until the client certificates to send session tickets, we
 	// are ready to do it now.
-	if err := hs.sendSessionTickets(); err != nil {
-		return err
-	}
-
-	return nil
+	return hs.prepareSessionTickets()
 }
 
 func (hs *serverHandshakeStateTLS13) readClientFinished() error {

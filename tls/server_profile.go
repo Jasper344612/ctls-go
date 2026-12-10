@@ -13,22 +13,58 @@ func (c *Config) serverALPN() []string {
 	return c.NextProtos
 }
 
-func (c *Config) serverCipherSuites(aesPreferred bool) []uint16 {
-	if c.ServerProfile == nil || c.ServerProfile.CipherSuites == nil {
+// PlainHTTPOnTLSError hands the bytes already consumed by TLS to the HTTP parser.
+type PlainHTTPOnTLSError struct {
+	Prefix []byte
+}
+
+func (*PlainHTTPOnTLSError) Error() string { return "tls: first record is not a TLS handshake" }
+
+func (c *Config) serverCipherSuites(peer []uint16, aesPreferred bool) []uint16 {
+	p := c.ServerProfile
+	if p == nil {
 		return c.cipherSuites(aesPreferred)
 	}
-	return slices.DeleteFunc(slices.Clone(c.ServerProfile.CipherSuites), func(id uint16) bool {
-		return cipherSuiteByID(id) == nil || (fips140.Enabled() && !slices.Contains(allowedCipherSuitesFIPS, id))
+	allowed := p.CipherSuites
+	if allowed == nil {
+		allowed = p.PreferredTLS12Ciphers
+	}
+	if allowed == nil {
+		allowed = c.cipherSuites(aesPreferred)
+	}
+	return serverCipherOrder(allowed, peer, p.PreferClientTLS12Ciphers, func(id uint16) bool {
+		return cipherSuiteByID(id) != nil && (!fips140.Enabled() || slices.Contains(allowedCipherSuitesFIPS, id))
 	})
 }
 
-func (c *Config) serverTLS13CipherSuites(defaults []uint16) []uint16 {
-	if c.ServerProfile == nil || c.ServerProfile.CipherSuites == nil {
+func (c *Config) serverTLS13CipherSuites(defaults, peer []uint16) []uint16 {
+	p := c.ServerProfile
+	if p == nil {
 		return defaults
 	}
-	return slices.DeleteFunc(slices.Clone(c.ServerProfile.CipherSuites), func(id uint16) bool {
-		return cipherSuiteTLS13ByID(id) == nil || (fips140.Enabled() && !slices.Contains(allowedCipherSuitesTLS13FIPS, id))
+	allowed := p.CipherSuites
+	if allowed == nil {
+		allowed = p.TLS13CipherSuites
+	}
+	if allowed == nil {
+		allowed = defaults
+	}
+	return serverCipherOrder(allowed, peer, p.PreferClientTLS13Ciphers, func(id uint16) bool {
+		return cipherSuiteTLS13ByID(id) != nil && (!fips140.Enabled() || slices.Contains(allowedCipherSuitesTLS13FIPS, id))
 	})
+}
+
+func serverCipherOrder(allowed, peer []uint16, preferClient bool, supported func(uint16) bool) []uint16 {
+	if !preferClient || peer == nil {
+		return slices.DeleteFunc(slices.Clone(allowed), func(id uint16) bool { return !supported(id) })
+	}
+	var ordered []uint16
+	for _, id := range peer {
+		if slices.Contains(allowed, id) && supported(id) {
+			ordered = append(ordered, id)
+		}
+	}
+	return ordered
 }
 
 func (c *Config) serverCurvePreferences(version uint16) []CurveID {

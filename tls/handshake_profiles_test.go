@@ -309,7 +309,7 @@ func TestBrotliCertificateAndNginxTickets(t *testing.T) {
 			return nil
 		},
 	}
-	serverProfile := nginx.V131OpenSSL35()
+	serverProfile := nginx.V130OpenSSL35()
 	serverProfile.CertificateCompression = []uint16{profile.CertificateCompressionBrotli}
 	var log bytes.Buffer
 	serverConf := &Config{Certificates: []Certificate{cert}, ServerProfile: serverProfile, KeyLogWriter: &log}
@@ -347,6 +347,8 @@ func TestBrotliCertificateAndNginxTickets(t *testing.T) {
 					t.Fatalf("ticket lifetime = %d, want 300", lifetime)
 				}
 			}
+		} else if len(cache.sessions) != 3 {
+			t.Fatalf("Nginx profile should issue one ticket after resumption; got %d tickets total", len(cache.sessions))
 		}
 	}
 }

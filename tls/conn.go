@@ -108,12 +108,12 @@ type Conn struct {
 	in, out          halfConn
 	keyUpdatePending bool         // protected by out.Mutex; flushed on next Write per BoringSSL
 	rawInput         bytes.Buffer // raw input, starting with a record header
-	input          bytes.Reader // application data waiting to be read, from rawInput.Next
-	hand           bytes.Buffer // handshake data waiting to be read
-	buffering      bool         // whether records are buffered in sendBuf
-	separateFlight bool
-	recordSizing   recordSizer
-	sendBuf        []byte // a buffer of records waiting to be sent
+	input            bytes.Reader // application data waiting to be read, from rawInput.Next
+	hand             bytes.Buffer // handshake data waiting to be read
+	buffering        bool         // whether records are buffered in sendBuf
+	separateFlight   bool
+	recordSizing     recordSizer
+	sendBuf          []byte // a buffer of records waiting to be sent
 
 	// bytesSent counts the bytes sent on the transport.
 	// packetsSent counts the records in the default sizing ramp.
@@ -631,6 +631,22 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		return c.in.setErrorLocked(errors.New("tls: internal error: attempted to read record with QUIC transport"))
 	}
 
+	// ngx_http_request.c:ngx_http_ssl_handshake peeks at the first byte
+	// to distinguish the TLS and plaintext request parsers.
+	serverFallback := !c.isClient && !c.haveVers && c.config.ServerProfile != nil && c.config.ServerProfile.PlainHTTPFallback
+	if serverFallback {
+		if err := c.readFromUntil(c.conn, 1); err != nil {
+			if err == io.ErrUnexpectedEOF && c.rawInput.Len() == 0 {
+				err = io.EOF
+			}
+			return c.in.setErrorLocked(err)
+		}
+		first := c.rawInput.Bytes()[0]
+		if recordType(first) != recordTypeHandshake && first&0x80 == 0 {
+			return c.in.setErrorLocked(&PlainHTTPOnTLSError{Prefix: bytes.Clone(c.rawInput.Bytes())})
+		}
+	}
+
 	// Read header, payload.
 	if err := c.readFromUntil(c.conn, recordHeaderLen); err != nil {
 		// RFC 8446, Section 6.1 suggests that EOF without an alertCloseNotify
@@ -647,6 +663,11 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 	hdr := c.rawInput.Bytes()[:recordHeaderLen]
 	typ := recordType(hdr[0])
 
+	// A TLS-looking first byte followed by a non-TLS major version fails
+	// inside OpenSSL's record layer rather than entering the HTTP parser.
+	if serverFallback && typ == recordTypeHandshake && hdr[1] != 3 {
+		return c.in.setErrorLocked(c.newRecordHeaderError(nil, "invalid initial record version"))
+	}
 	// No valid TLS record has a type of 0x80, however SSLv2 handshakes
 	// start with a uint16 length where the MSB is set and the first record
 	// is always < 256 bytes long. Therefore typ == 0x80 strongly suggests
@@ -1325,6 +1346,20 @@ func (c *Conn) handleRenegotiation() error {
 		return err
 	}
 
+	// statem_srvr.c:tls_process_client_hello sends warning no_renegotiation
+	// and keeps the established TLS 1.2 connection usable.
+	if p := c.config.ServerProfile; !c.isClient && p != nil && p.RejectClientRenegotiation {
+		if _, ok := msg.(*clientHelloMsg); ok {
+			c.retryCount++
+			if c.retryCount > maxUselessRecords {
+				return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			}
+			c.out.Lock()
+			defer c.out.Unlock()
+			return c.writeAlertLocked(alertNoRenegotiation)
+		}
+	}
+
 	helloReq, ok := msg.(*helloRequestMsg)
 	if !ok {
 		c.sendAlert(alertUnexpectedMessage)
@@ -1503,6 +1538,13 @@ func (c *Conn) Close() error {
 	}
 
 	var alertErr error
+	if p := c.config.ServerProfile; !c.isClient && p != nil && p.Close.OnServerClose != profile.CloseDefault {
+		if c.isHandshakeComplete.Load() && p.Close.OnServerClose == profile.CloseNotify {
+			alertErr = c.closeNotify()
+		}
+		c.closeAfterAlert(p.Close.OnServerClose)
+		return alertErr
+	}
 	if c.isHandshakeComplete.Load() {
 		if err := c.closeNotify(); err != nil {
 			alertErr = fmt.Errorf("tls: failed to send closeNotify alert (but connection was closed anyway): %w", err)

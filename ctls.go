@@ -32,10 +32,12 @@ var _ TLSConn = (*tls.Conn)(nil)
 type dialFunc = func(context.Context, string, string) (net.Conn, error)
 
 type options struct {
-	config *tls.Config
-	h2     *profile.H2ClientProfile
-	dial   dialFunc
-	alpn   []string
+	config      *tls.Config
+	h2          *profile.H2ClientProfile
+	h2Server    *profile.H2ServerProfile
+	http1Server *profile.HTTP1ServerProfile
+	dial        dialFunc
+	alpn        []string
 }
 
 // Option configures a TLS connection or HTTP transport. Options are applied
@@ -45,7 +47,7 @@ type Option func(*options) error
 // Profiles lists the built-in and custom profiles in the default registry.
 func Profiles() []string { return profile.List() }
 
-// WithProfile selects the TLS and HTTP/2 profiles registered under id.
+// WithProfile selects the TLS, HTTP/2 and HTTP/1 server or client profiles under id.
 func WithProfile(id string) Option {
 	return func(o *options) error {
 		p, ok := profile.Get(id)
@@ -53,6 +55,7 @@ func WithProfile(id string) Option {
 			return fmt.Errorf("ctls: unknown profile %q", id)
 		}
 		o.config.ClientProfile, o.config.ServerProfile, o.h2 = p.Client, p.Server, p.H2Client
+		o.h2Server, o.http1Server = p.H2Server, p.HTTP1Server
 		return nil
 	}
 }
@@ -211,9 +214,9 @@ func Client(raw net.Conn, opts ...Option) (*tls.Conn, error) {
 	return tls.Client(raw, cfg), nil
 }
 
-// Server wraps raw as a TLS server. The handshake runs on the first I/O or
+// TLSServer wraps raw as a TLS server. The handshake runs on the first I/O or
 // when explicitly requested. On an option error, raw still belongs to the caller.
-func Server(raw net.Conn, opts ...Option) (*tls.Conn, error) {
+func TLSServer(raw net.Conn, opts ...Option) (*tls.Conn, error) {
 	cfg, err := NewTLSConfig(opts...)
 	if err != nil {
 		return nil, err

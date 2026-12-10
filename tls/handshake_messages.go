@@ -6,6 +6,7 @@ package tls
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -1916,7 +1917,8 @@ func (m *certificateVerifyMsg) unmarshal(data []byte) bool {
 }
 
 type newSessionTicketMsg struct {
-	ticket []byte
+	lifetimeHint uint32
+	ticket       []byte
 }
 
 func (m *newSessionTicketMsg) marshal() ([]byte, error) {
@@ -1928,6 +1930,7 @@ func (m *newSessionTicketMsg) marshal() ([]byte, error) {
 	x[1] = uint8(length >> 16)
 	x[2] = uint8(length >> 8)
 	x[3] = uint8(length)
+	binary.BigEndian.PutUint32(x[4:8], m.lifetimeHint)
 	x[8] = uint8(ticketLen >> 8)
 	x[9] = uint8(ticketLen)
 	copy(x[10:], m.ticket)
@@ -1950,6 +1953,7 @@ func (m *newSessionTicketMsg) unmarshal(data []byte) bool {
 		return false
 	}
 
+	m.lifetimeHint = binary.BigEndian.Uint32(data[4:8])
 	m.ticket = data[10:]
 
 	return true

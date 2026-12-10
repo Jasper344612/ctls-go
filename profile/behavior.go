@@ -22,6 +22,7 @@ const (
 	GenericAlertIllegalParameter
 	GenericAlertDecodeError
 	GenericAlertUnexpectedMessage
+	UnsupportedCipher
 )
 
 const (
@@ -29,6 +30,7 @@ const (
 	AlertBadRecordMAC         uint8 = 20
 	AlertCertificateUnknown   uint8 = 46
 	AlertIllegalParameter     uint8 = 47
+	AlertHandshakeFailure     uint8 = 40
 	AlertDecodeError          uint8 = 50
 	AlertProtocolVersion      uint8 = 70
 	AlertMissingExtension     uint8 = 109
@@ -57,6 +59,8 @@ const (
 type ClosePolicy struct {
 	ByError map[ErrorKind]CloseAction
 	ByAlert map[uint8]CloseAction
+	// OnServerClose selects the transport action on explicit server Close.
+	OnServerClose CloseAction
 }
 
 type RecordSizingPolicy struct {
@@ -98,6 +102,12 @@ type ExtensionOrderPolicy struct {
 type TicketPolicy struct {
 	Count    int
 	Lifetime time.Duration
+	// AfterClientFinished defers tickets until the peer Finished is verified.
+	AfterClientFinished bool
+	// ResumeCount overrides the ticket count on a resumed TLS 1.3 handshake.
+	ResumeCount int
+	// LimitResumedTickets enables ResumeCount, including a zero count.
+	LimitResumedTickets bool
 }
 
 // KeyUpdatePolicy controls when a TLS 1.3 KeyUpdate response is flushed.
