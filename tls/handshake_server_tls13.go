@@ -789,6 +789,11 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 
 	encryptedExtensions := new(encryptedExtensionsMsg)
 	encryptedExtensions.alpnProtocol = c.clientProtocol
+	ackServerName := !c.didResume
+	if p := c.config.ServerProfile; p != nil {
+		encryptedExtensions.extensionOrder = p.EncryptedExtensionOrder
+		ackServerName = ackServerName || p.AckServerNameOnResume
+	}
 
 	if c.quic != nil {
 		p, err := c.quicGetTransportParameters()
@@ -799,9 +804,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 		encryptedExtensions.earlyData = hs.earlyData
 	}
 
-	if !hs.c.didResume && hs.clientHello.serverName != "" {
-		encryptedExtensions.serverNameAck = true
-	}
+	encryptedExtensions.serverNameAck = ackServerName && hs.clientHello.serverName != ""
 
 	// If client sent ECH extension, but we didn't accept it,
 	// send retry configs, if available.
@@ -969,6 +972,10 @@ func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
 		return false
 	}
 
+	if p := hs.c.config.ServerProfile; p != nil && p.Tickets.SendWithoutPSKModes {
+		return true
+	}
+
 	// Don't send tickets the client wouldn't use. See RFC 8446, Section 4.2.9.
 	return hs.c.config.serverAcceptsDHEPSK() && slices.Contains(hs.clientHello.pskModes, pskModeDHE)
 }
@@ -997,19 +1004,36 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
 		return nil
 	}
 	count := 1
+	coalesce := false
 	if p := c.config.ServerProfile; p != nil {
 		count = p.Tickets.Count
+		coalesce = p.Tickets.Coalesce
 		if hs.usingPSK && p.Tickets.LimitResumedTickets {
 			count = p.Tickets.ResumeCount
 		}
 	}
-	if c.config.serverTicketLifetime() < time.Second {
+	if count <= 0 || c.config.serverTicketLifetime() < time.Second {
 		return nil
+	}
+	// The initial handshake flight already owns its buffer when tickets
+	// are sent before client Finished.
+	ownsBuffer := coalesce && !c.buffering
+	if ownsBuffer {
+		c.buffering = true
 	}
 	for range count {
 		if err := c.sendSessionTicket(false, nil); err != nil {
+			if ownsBuffer {
+				// Deliver any complete records already queued, including an
+				// alert from ticket generation, before returning the error.
+				_, _ = c.flush()
+			}
 			return err
 		}
+	}
+	if ownsBuffer {
+		_, err := c.flush()
+		return err
 	}
 	return nil
 }
@@ -1021,7 +1045,20 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 	}
 	// Each ticket in this connection uses a distinct nonce and PSK.
 	m := new(newSessionTicketMsgTLS13)
-	if c.ticketsSent != 0 {
+	var policy profile.TicketPolicy
+	if p := c.config.ServerProfile; p != nil {
+		policy = p.Tickets
+	}
+	if size := policy.NonceSize; size > 0 {
+		if size > 255 || c.ticketsSent>>(8*size) != 0 {
+			return errors.New("tls: session ticket nonce does not fit configured size")
+		}
+		var counter [8]byte
+		binary.BigEndian.PutUint64(counter[:], c.ticketsSent)
+		m.nonce = make([]byte, size)
+		width := min(size, len(counter))
+		copy(m.nonce[size-width:], counter[len(counter)-width:])
+	} else if c.ticketsSent != 0 {
 		m.nonce = binary.BigEndian.AppendUint64(nil, c.ticketsSent)
 	}
 	c.ticketsSent++
@@ -1039,10 +1076,24 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 			return err
 		}
 	} else {
+		if policy.IdentitySize > 65535 {
+			return errors.New("tls: session ticket identity size exceeds 65535 bytes")
+		}
 		stateBytes, err := state.Bytes()
 		if err != nil {
 			c.sendAlert(alertInternalError)
 			return err
+		}
+		// Each Extra entry adds a three-byte length prefix. If the state
+		// cannot fit at the requested size, keep the complete state.
+		const extraPrefixSize = 3
+		if padding := policy.IdentitySize - ticketEncryptionOverhead - len(stateBytes); policy.IdentitySize > 0 && padding >= extraPrefixSize {
+			state.Extra = slices.Concat(state.Extra, [][]byte{make([]byte, padding-extraPrefixSize)})
+			stateBytes, err = state.Bytes()
+			if err != nil {
+				c.sendAlert(alertInternalError)
+				return err
+			}
 		}
 		m.label, err = c.config.encryptTicket(stateBytes, c.ticketKeys)
 		if err != nil {

@@ -23,6 +23,10 @@ func common() *profile.TLSServerProfile {
 			0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f,
 		},
 		PreferClientTLS12Ciphers: true,
+		// ssl_sess.c:ssl_generate_session_id generates an ID when no ticket is expected.
+		TLS12SessionIDSize: 32,
+		// t1_lib.c:ecformats_default lists uncompressed and both compressed formats.
+		TLS12PointFormats: []uint8{0, 1, 2},
 		// statem_srvr.c:tls_early_post_process_client_hello delegates TLS 1.3
 		// cipher selection to ssl3_choose_cipher.
 		PreferClientTLS13Ciphers: true,
@@ -31,14 +35,18 @@ func common() *profile.TLSServerProfile {
 		SupportedGroups: []uint16{0x11ec, 0x001d, 0x0017, 0x0018, 0x0019},
 		// ngx_http_request.c:ngx_http_ssl_handshake dispatches h2 when
 		// negotiated. extensions.c:final_psk requires a usable PSK mode.
-		ALPN:     []string{"h2", "http/1.1"},
-		PSKModes: []uint8{1},
+		ALPN:                         []string{"h2", "http/1.1"},
+		PSKModes:                     []uint8{1},
+		EncryptedExtensionOrder:      []uint16{0, 16},
+		AckServerNameOnResume:        true,
+		PreVersionAlertRecordVersion: 0x0303,
 		// statem_srvr.c:ossl_statem_server13_write_transition emits tickets
 		// after client Finished, with at most one on resumption.
 		// ngx_event_openssl.c:ngx_ssl_session_cache sets the session timeout.
 		Tickets: profile.TicketPolicy{
-			Count: 2, Lifetime: 300 * time.Second, AfterClientFinished: true,
+			Count: 2, Lifetime: 300 * time.Second, AfterClientFinished: true, Coalesce: true,
 			LimitResumedTickets: true, ResumeCount: 1,
+			SendWithoutPSKModes: true, NonceSize: 8, IdentitySize: 224,
 		},
 		Alerts: profile.AlertPolicy{
 			// extensions.c:tls_collect_extensions rejects duplicate extensions.
@@ -86,6 +94,9 @@ func h2Server() *profile.H2ServerProfile {
 		},
 		// ngx_http_v2.c:ngx_http_v2_init sends MAX_WINDOW - DEFAULT_WINDOW.
 		InitialConnWindowUpdate: 2147418112,
+		// ngx_http_v2_read_handler drains available reads before flushing.
+		// A short window allows that ordering on a blocking net.Conn.
+		InitialFlightReadWindow: 5 * time.Millisecond,
 		// ngx_http_v2.c:ngx_http_v2_state_ping handles PING and skips ACK.
 		AllowPingBeforeSettings: true, IgnoreUnsolicitedPingAck: true,
 		// ngx_http_v2.c:ngx_http_v2_construct_request_line finalizes with 400.
@@ -94,6 +105,10 @@ func h2Server() *profile.H2ServerProfile {
 		FastCloseOnError: true,
 		// ngx_http_v2.c:ngx_http_v2_state_rst_stream ignores unknown non-zero stream IDs.
 		IgnoreUnknownStreamRST: true,
+		FlushHeadersBeforeData: true,
+		// ngx_http_v2_header_filter uses static indexes and signals a zero
+		// encoder table size after SETTINGS_HEADER_TABLE_SIZE.
+		UseHPACKStaticTableOnly: true,
 	}
 }
 

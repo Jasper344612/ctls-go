@@ -24,6 +24,15 @@ type TLSServerProfile struct {
 	PreferClientTLS12Ciphers  bool
 	PreferClientTLS13Ciphers  bool
 	TLS13CipherSuites         []uint16
+	// EncryptedExtensionOrder lists extensions to emit first in EncryptedExtensions.
+	EncryptedExtensionOrder []uint16
+	// AckServerNameOnResume acknowledges an offered SNI in TLS 1.3 resumption.
+	AckServerNameOnResume        bool
+	PreVersionAlertRecordVersion uint16
+	// TLS12SessionIDSize sets the random session ID length for full handshakes without a ticket.
+	TLS12SessionIDSize int
+	// TLS12PointFormats overrides the server's default EC point format list.
+	TLS12PointFormats []uint8
 }
 
 func (p *TLSServerProfile) Clone() *TLSServerProfile {
@@ -40,6 +49,8 @@ func (p *TLSServerProfile) Clone() *TLSServerProfile {
 	c.ALPN = slices.Clone(p.ALPN)
 	c.CertificateCompression = slices.Clone(p.CertificateCompression)
 	c.PSKModes = slices.Clone(p.PSKModes)
+	c.EncryptedExtensionOrder = slices.Clone(p.EncryptedExtensionOrder)
+	c.TLS12PointFormats = slices.Clone(p.TLS12PointFormats)
 	c.Alerts = maps.Clone(p.Alerts)
 	c.Close.ByError = maps.Clone(p.Close.ByError)
 	c.Close.ByAlert = maps.Clone(p.Close.ByAlert)

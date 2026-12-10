@@ -304,6 +304,7 @@ func TestBrotliCertificateAndNginxTickets(t *testing.T) {
 	var verifyCalled bool
 	clientConf := &Config{
 		ServerName: testServerName, RootCAs: roots, ClientProfile: chrome.V133(), ClientSessionCache: cache,
+		NextProtos: []string{"h2"},
 		VerifyPeerCertificate: func(certs [][]byte, chains [][]*x509.Certificate) error {
 			verifyCalled = len(chains) > 0 && len(certs) == 1 && bytes.Equal(certs[0], cert.Certificate[0])
 			return nil
@@ -333,12 +334,14 @@ func TestBrotliCertificateAndNginxTickets(t *testing.T) {
 		if state.DidResume != (round == 1) || server.ConnectionState().DidResume != (round == 1) {
 			t.Fatalf("ticket resumption round %d failed", round)
 		}
+		writes := captured.takeWrites()
+		assertNginxTicketsOnWire(t, writes, server, 2-round)
 		if round == 0 {
 			if !verifyCalled || len(state.PeerCertificates) != 1 ||
 				!bytes.Equal(state.PeerCertificates[0].Raw, cert.Certificate[0]) {
 				t.Fatal("verified certificate was not exposed by the hook and state")
 			}
-			assertCompressedCertificateOnWire(t, captured.takeWrites(), log.String(), state.CipherSuite)
+			assertCompressedCertificateOnWire(t, writes, log.String(), state.CipherSuite)
 			if len(cache.sessions) != 2 || bytes.Equal(cache.sessions[0].secret, cache.sessions[1].secret) {
 				t.Fatal("Nginx profile did not send two tickets with distinct PSKs")
 			}
@@ -353,7 +356,7 @@ func TestBrotliCertificateAndNginxTickets(t *testing.T) {
 	}
 }
 
-func assertCompressedCertificateOnWire(t *testing.T, writes [][]byte, keylog string, suiteID uint16) {
+func serverHandshakeRecordReader(t *testing.T, keylog string, suiteID uint16) *halfConn {
 	t.Helper()
 	var secret []byte
 	for line := range strings.SplitSeq(keylog, "\n") {
@@ -370,9 +373,14 @@ func assertCompressedCertificateOnWire(t *testing.T, writes [][]byte, keylog str
 	if len(secret) == 0 {
 		t.Fatal("server handshake traffic secret was not logged")
 	}
-	var conn halfConn
-	conn.version = VersionTLS13
+	conn := &halfConn{version: VersionTLS13}
 	conn.setTrafficSecret(cipherSuiteTLS13ByID(suiteID), QUICEncryptionLevelHandshake, secret)
+	return conn
+}
+
+func assertCompressedCertificateOnWire(t *testing.T, writes [][]byte, keylog string, suiteID uint16) {
+	t.Helper()
+	conn := serverHandshakeRecordReader(t, keylog, suiteID)
 	for _, record := range wireRecords(t, writes) {
 		if recordType(record[0]) != recordTypeApplicationData {
 			continue
@@ -380,6 +388,12 @@ func assertCompressedCertificateOnWire(t *testing.T, writes [][]byte, keylog str
 		body, typ, err := conn.decrypt(record)
 		if err != nil || typ != recordTypeHandshake || len(body) < 4 {
 			t.Fatalf("could not decrypt server handshake record: %v", err)
+		}
+		if body[0] == typeEncryptedExtensions {
+			want := []uint16{extensionServerName, extensionALPN}
+			if got := encryptedExtensionIDs(t, body); !slices.Equal(got, want) {
+				t.Fatalf("wire EncryptedExtensions order = %v, want %v", got, want)
+			}
 		}
 		if body[0] == typeCertificate {
 			t.Fatal("server sent a plain Certificate despite Brotli negotiation")

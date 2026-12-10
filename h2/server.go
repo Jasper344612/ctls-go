@@ -45,25 +45,28 @@ type serverResult struct {
 }
 
 type serverConn struct {
-	conn        net.Conn
-	handler     http.Handler
-	profile     *profile.H2ServerProfile
-	headers     *profile.HTTP1ServerProfile
-	ctx         context.Context
-	writer      *http2.Framer
-	reader      *http2.Framer
-	output      bytes.Buffer
-	streams     map[uint32]*serverStream
-	results     chan serverResult
-	lastStream  uint32
-	settings    bool
-	send        int64
-	recv        int64
-	recvMax     int64
-	peerWindow  int64
-	localWindow int64
-	peerFrame   int
-	maxStreams  uint32
+	conn              net.Conn
+	handler           http.Handler
+	profile           *profile.H2ServerProfile
+	headers           *profile.HTTP1ServerProfile
+	ctx               context.Context
+	writer            *http2.Framer
+	reader            *http2.Framer
+	output            bytes.Buffer
+	headerBlock       bytes.Buffer
+	headerEncoder     *hpack.Encoder
+	headerTableUpdate bool
+	streams           map[uint32]*serverStream
+	results           chan serverResult
+	lastStream        uint32
+	settings          bool
+	send              int64
+	recv              int64
+	recvMax           int64
+	peerWindow        int64
+	localWindow       int64
+	peerFrame         int
+	maxStreams        uint32
 }
 
 // ServeConn serves HTTP/2 and closes conn on return. An optional HTTP response
@@ -89,21 +92,21 @@ func ServeConn(conn net.Conn, handler http.Handler, p *profile.H2ServerProfile, 
 		c.headers = headers[0]
 	}
 	c.writer = http2.NewFramer(&c.output, nil)
+	if p.UseHPACKDynamicTable && !p.UseHPACKStaticTableOnly {
+		c.headerEncoder = hpack.NewEncoder(&c.headerBlock)
+	}
 	c.reader = http2.NewFramer(nil, conn)
 	c.reader.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	c.reader.MaxHeaderListSize = 64 << 10
-	if err := c.initialFlight(); err != nil {
+	if err := c.queueInitialFlight(); err != nil {
 		return err
 	}
-	if err := c.readPreface(); err != nil {
-		return c.finish(err)
-	}
-	return c.finish(c.serve())
+	return c.serve()
 }
 
-func (c *serverConn) initialFlight() error {
+func (c *serverConn) queueInitialFlight() error {
 	// ngx_http_v2.c:ngx_http_v2_init queues SETTINGS then WINDOW_UPDATE
-	// before reading the peer preface; send both in one transport write.
+	// before reading the peer preface.
 	var settings []http2.Setting
 	frameSize := uint32(serverDefaultFrame)
 	for _, item := range c.profile.InitialSettings {
@@ -131,7 +134,7 @@ func (c *serverConn) initialFlight() error {
 		c.recv += int64(delta)
 	}
 	c.recvMax = c.recv
-	return c.flush()
+	return nil
 }
 
 func (c *serverConn) readPreface() error {
@@ -155,22 +158,45 @@ type serverFrame struct {
 }
 
 func (c *serverConn) serve() error {
+	var initialFlush <-chan time.Time
+	if wait := c.profile.InitialFlightReadWindow; wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		initialFlush = timer.C
+	} else if err := c.flush(); err != nil {
+		return err
+	}
+
 	incoming, advance := make(chan serverFrame), make(chan struct{})
 	go c.readFrames(incoming, advance)
 	for {
 		select {
 		case input := <-incoming:
 			if err := c.receive(input); err != nil {
-				return err
+				return c.finish(err, initialFlush != nil)
 			}
 			// Framer reuses its read buffer. All frame data is consumed before
 			// handing it back to the reader.
 			advance <- struct{}{}
+			if initialFlush != nil {
+				continue
+			}
+		case <-initialFlush:
+			initialFlush = nil
 		case result := <-c.results:
 			if stream := c.streams[result.id]; stream != nil {
-				if err := c.respond(result.id, stream, result.response); err != nil {
-					return err
+				// Send queued control frames before the first handler response.
+				if initialFlush != nil {
+					initialFlush = nil
+					if err := c.flush(); err != nil {
+						return err
+					}
 				}
+				if err := c.respond(result.id, stream, result.response); err != nil {
+					return c.finish(err, false)
+				}
+			} else {
+				continue
 			}
 		}
 		if err := c.flush(); err != nil {
@@ -180,6 +206,13 @@ func (c *serverConn) serve() error {
 }
 
 func (c *serverConn) readFrames(incoming chan<- serverFrame, advance <-chan struct{}) {
+	if err := c.readPreface(); err != nil {
+		select {
+		case incoming <- serverFrame{err: err}:
+		case <-c.ctx.Done():
+		}
+		return
+	}
 	for {
 		header, err := c.reader.ReadFrameHeader()
 		var frame http2.Frame
@@ -269,6 +302,13 @@ func (c *serverConn) applySettings(f *http2.SettingsFrame) error {
 			}
 		}
 		switch s.ID {
+		case http2.SettingHeaderTableSize:
+			if c.profile.UseHPACKStaticTableOnly {
+				c.headerTableUpdate = true
+			} else if c.headerEncoder != nil {
+				c.headerEncoder.SetMaxDynamicTableSizeLimit(s.Val)
+				c.headerEncoder.SetMaxDynamicTableSize(s.Val)
+			}
 		case http2.SettingInitialWindowSize:
 			window = int64(s.Val)
 		case http2.SettingMaxFrameSize:
@@ -476,6 +516,11 @@ func (c *serverConn) respond(id uint32, stream *serverStream, response httpserve
 		c.remove(id)
 		return nil
 	}
+	if c.profile.FlushHeadersBeforeData {
+		if err := c.flush(); err != nil {
+			return err
+		}
+	}
 	stream.ended = true
 	stream.response = &response
 	return c.sendData(id, stream)
@@ -483,9 +528,29 @@ func (c *serverConn) respond(id uint32, stream *serverStream, response httpserve
 
 func (c *serverConn) writeHeaders(id uint32, response httpserver.Response) error {
 	var block bytes.Buffer
-	enc := hpack.NewEncoder(&block)
-	enc.SetMaxDynamicTableSizeLimit(0)
-	if err := enc.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(response.Status)}); err != nil {
+	output := &block
+	enc := c.headerEncoder
+	staticOnly := c.profile.UseHPACKStaticTableOnly
+	if staticOnly {
+		if c.headerTableUpdate {
+			block.WriteByte(0x20) // HPACK dynamic table size update to zero.
+			c.headerTableUpdate = false
+		}
+	} else if enc == nil {
+		enc = hpack.NewEncoder(output)
+		enc.SetMaxDynamicTableSizeLimit(0)
+	} else {
+		output = &c.headerBlock
+		output.Reset()
+	}
+	writeField := func(name, value string) error {
+		if staticOnly {
+			writeStaticHPACKField(&block, name, value)
+			return nil
+		}
+		return enc.WriteField(hpack.HeaderField{Name: name, Value: value})
+	}
+	if err := writeField(":status", strconv.Itoa(response.Status)); err != nil {
 		return err
 	}
 	var keys []string
@@ -516,12 +581,12 @@ func (c *serverConn) writeHeaders(id uint32, response httpserver.Response) error
 			if !httpguts.ValidHeaderFieldValue(value) {
 				continue
 			}
-			if err := enc.WriteField(hpack.HeaderField{Name: strings.ToLower(name), Value: value}); err != nil {
+			if err := writeField(strings.ToLower(name), value); err != nil {
 				return err
 			}
 		}
 	}
-	data := block.Bytes()
+	data := output.Bytes()
 	n := min(len(data), c.peerFrame)
 	if err := c.writer.WriteHeaders(http2.HeadersFrameParam{
 		StreamID: id, BlockFragment: data[:n], EndHeaders: n == len(data), EndStream: len(response.Body) == 0,
@@ -593,7 +658,7 @@ func (c *serverConn) flush() error {
 	return err
 }
 
-func (c *serverConn) finish(err error) error {
+func (c *serverConn) finish(err error, initialFlightPending bool) error {
 	if errors.Is(err, io.EOF) {
 		return nil
 	}
@@ -602,7 +667,9 @@ func (c *serverConn) finish(err error) error {
 		// ngx_http_v2.c:ngx_http_v2_finalize_connection flushes GOAWAY
 		// before ngx_http_close_connection starts the TLS shutdown.
 		_ = c.conn.SetWriteDeadline(time.Now().Add(time.Second))
-		c.output.Reset()
+		if !initialFlightPending {
+			c.output.Reset()
+		}
 		if writeErr := c.writer.WriteGoAway(c.lastStream, http2.ErrCode(code), nil); writeErr == nil {
 			_ = c.flush()
 		}

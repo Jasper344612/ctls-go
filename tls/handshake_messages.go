@@ -1036,6 +1036,7 @@ func (m *serverHelloMsg) originalBytes() []byte {
 
 type encryptedExtensionsMsg struct {
 	duplicateExtension      bool
+	extensionOrder          []uint16
 	alpnProtocol            string
 	quicTransportParameters []byte
 	earlyData               bool
@@ -1044,41 +1045,54 @@ type encryptedExtensionsMsg struct {
 }
 
 func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
+	extensions := [...]struct {
+		id      uint16
+		present bool
+		body    func(*cryptobyte.Builder)
+	}{
+		{extensionALPN, len(m.alpnProtocol) > 0, func(b *cryptobyte.Builder) {
+			b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+				b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
+					b.AddBytes([]byte(m.alpnProtocol))
+				})
+			})
+		}},
+		{extensionQUICTransportParameters, m.quicTransportParameters != nil, func(b *cryptobyte.Builder) {
+			b.AddBytes(m.quicTransportParameters)
+		}},
+		{extensionEarlyData, m.earlyData, nil},
+		{extensionEncryptedClientHello, len(m.echRetryConfigs) > 0, func(b *cryptobyte.Builder) {
+			b.AddBytes(m.echRetryConfigs)
+		}},
+		{extensionServerName, m.serverNameAck, nil},
+	}
 	var b cryptobyte.Builder
 	b.AddUint8(typeEncryptedExtensions)
 	b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
 		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-			if len(m.alpnProtocol) > 0 {
-				b.AddUint16(extensionALPN)
-				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-					b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-						b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
-							b.AddBytes([]byte(m.alpnProtocol))
-						})
-					})
-				})
+			write := func(i int) {
+				ext := &extensions[i]
+				if !ext.present {
+					return
+				}
+				ext.present = false
+				b.AddUint16(ext.id)
+				if ext.body == nil {
+					b.AddUint16(0)
+				} else {
+					b.AddUint16LengthPrefixed(ext.body)
+				}
 			}
-			if m.quicTransportParameters != nil { // marshal zero-length parameters when present
-				// draft-ietf-quic-tls-32, Section 8.2
-				b.AddUint16(extensionQUICTransportParameters)
-				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-					b.AddBytes(m.quicTransportParameters)
-				})
+			for _, id := range m.extensionOrder {
+				for i, ext := range extensions {
+					if ext.id == id {
+						write(i)
+						break
+					}
+				}
 			}
-			if m.earlyData {
-				// RFC 8446, Section 4.2.10
-				b.AddUint16(extensionEarlyData)
-				b.AddUint16(0) // empty extension_data
-			}
-			if len(m.echRetryConfigs) > 0 {
-				b.AddUint16(extensionEncryptedClientHello)
-				b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-					b.AddBytes(m.echRetryConfigs)
-				})
-			}
-			if m.serverNameAck {
-				b.AddUint16(extensionServerName)
-				b.AddUint16(0) // empty extension_data
+			for i := range extensions {
+				write(i)
 			}
 		})
 	})

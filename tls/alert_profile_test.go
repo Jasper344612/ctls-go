@@ -185,7 +185,10 @@ func TestDuplicateExtensionAlert(t *testing.T) {
 	if _, err := clientWire.Write(append(record, raw...)); err != nil {
 		t.Fatal(err)
 	}
-	assertPlainAlert(t, clientWire, alertIllegalParameter)
+	alertRecord := assertPlainAlert(t, clientWire, alertIllegalParameter)
+	if version := binary.BigEndian.Uint16(alertRecord[1:3]); version != VersionTLS12 {
+		t.Fatalf("pre-version alert record version = %#04x, want %#04x", version, VersionTLS12)
+	}
 	expectAlert(t, <-peerErr, alertIllegalParameter)
 	expectEOF(t, clientWire)
 }
@@ -293,7 +296,7 @@ func readWireRecord(r io.Reader) ([]byte, error) {
 	return data, err
 }
 
-func assertPlainAlert(t *testing.T, conn net.Conn, want alert) {
+func assertPlainAlert(t *testing.T, conn net.Conn, want alert) []byte {
 	t.Helper()
 	record, err := readWireRecord(conn)
 	if err != nil {
@@ -303,6 +306,7 @@ func assertPlainAlert(t *testing.T, conn net.Conn, want alert) {
 		!bytes.Equal(record[recordHeaderLen:], []byte{alertLevelError, byte(want)}) {
 		t.Fatalf("received record %x, want alert %d", record, want)
 	}
+	return record
 }
 
 func expectAlert(t *testing.T, err error, want alert) {

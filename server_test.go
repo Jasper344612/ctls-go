@@ -26,8 +26,7 @@ import (
 
 func m3Listener(t *testing.T) (net.Listener, *stdtls.Config) {
 	t.Helper()
-	cfg, roots := certificate(t)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return m3ListenerWithHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil {
 			t.Error("handler did not receive TLS state")
 		}
@@ -37,7 +36,12 @@ func m3Listener(t *testing.T) (net.Listener, *stdtls.Config) {
 		}
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, "hello")
-	})
+	}))
+}
+
+func m3ListenerWithHandler(t *testing.T, handler http.Handler) (net.Listener, *stdtls.Config) {
+	t.Helper()
+	cfg, roots := certificate(t)
 	srv, err := ctls.NewServer(handler, ctls.WithProfile(nginx.V130OpenSSL35ID), ctls.WithCertificates(cfg.Certificates...))
 	check(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -342,6 +346,245 @@ func TestM3H2Requests(t *testing.T) {
 	check(t, err)
 	if data, ok := frame.(*http2.DataFrame); !ok || string(data.Data()) != "hello" || !data.StreamEnded() {
 		t.Fatalf("expected handler payload, got %v", frame)
+	}
+}
+
+func TestNginxH2ResponseRecordsAndHPACK(t *testing.T) {
+	const date = "Thu, 10 Dec 2026 06:47:32 GMT"
+	const body = "0123456789abcdef"
+	ln, cfg := m3ListenerWithHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", date)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, body)
+	}))
+	_, wire, fr := m3H2(t, ln, cfg)
+	fr.ReadMetaHeaders = nil // Inspect the HPACK representation before decoding.
+	setTableSize := func(settings ...http2.Setting) {
+		t.Helper()
+		check(t, fr.WriteSettings(settings...))
+		frame, err := fr.ReadFrame()
+		check(t, err)
+		if ack, ok := frame.(*http2.SettingsFrame); !ok || !ack.IsAck() {
+			t.Fatalf("expected SETTINGS ACK, got %v", frame)
+		}
+	}
+	var request bytes.Buffer
+	enc := hpack.NewEncoder(&request)
+	for _, field := range []hpack.HeaderField{
+		{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
+		{Name: ":path", Value: "/"}, {Name: ":authority", Value: testHost},
+	} {
+		check(t, enc.WriteField(field))
+	}
+	decoder := hpack.NewDecoder(4096, nil)
+	for _, round := range []struct {
+		id         uint32
+		tableSize  *http2.Setting
+		wantPrefix []byte
+		wantSize   uint32
+	}{
+		// Chrome's SETTINGS_HEADER_TABLE_SIZE in diff-full.json triggers
+		// a zero size update before :status 200 and the static server name.
+		{1, &http2.Setting{ID: http2.SettingHeaderTableSize, Val: 65536}, []byte{0x20, 0x88, 0x76}, 50},
+		// Repeated fields still use static names. The update is one-shot.
+		{3, nil, []byte{0x88, 0x76}, 49},
+		{5, &http2.Setting{ID: http2.SettingHeaderTableSize, Val: 0}, []byte{0x20, 0x88, 0x76}, 50},
+		{7, &http2.Setting{ID: http2.SettingHeaderTableSize, Val: 128}, []byte{0x20, 0x88, 0x76}, 50},
+	} {
+		if round.tableSize != nil {
+			setTableSize(*round.tableSize)
+			decoder.SetAllowedMaxDynamicTableSize(round.tableSize.Val)
+		}
+		wire.wire.Reset()
+		check(t, fr.WriteHeaders(http2.HeadersFrameParam{
+			StreamID: round.id, BlockFragment: request.Bytes(), EndHeaders: true, EndStream: true,
+		}))
+		frame, err := fr.ReadFrame()
+		check(t, err)
+		head, ok := frame.(*http2.HeadersFrame)
+		if !ok || head.StreamID != round.id || !head.HeadersEnded() || head.StreamEnded() {
+			t.Fatalf("stream %d: expected HEADERS before DATA, got %v", round.id, frame)
+		}
+		block := head.HeaderBlockFragment()
+		if !bytes.HasPrefix(block, round.wantPrefix) {
+			t.Fatalf("stream %d: unexpected HPACK block %x", round.id, block)
+		}
+		fields, err := decoder.DecodeFull(block)
+		check(t, err)
+		wantFields := []hpack.HeaderField{
+			{Name: ":status", Value: "200"}, {Name: "server", Value: "nginx/1.30.9"},
+			{Name: "date", Value: date}, {Name: "content-type", Value: "text/plain"},
+			{Name: "content-length", Value: "16"},
+		}
+		if !reflect.DeepEqual(fields, wantFields) {
+			t.Fatalf("stream %d: decoded %v, want %v", round.id, fields, wantFields)
+		}
+		if head.Header().Length != round.wantSize {
+			t.Fatalf("stream %d: HEADERS payload = %d bytes, want %d (HPACK %x)", round.id, head.Header().Length, round.wantSize, block)
+		}
+		frame, err = fr.ReadFrame()
+		check(t, err)
+		data, ok := frame.(*http2.DataFrame)
+		if !ok || data.StreamID != round.id || !data.StreamEnded() || string(data.Data()) != body {
+			t.Fatalf("stream %d: unexpected DATA %v", round.id, frame)
+		}
+		raw := wire.wire.Bytes()
+		for i := range 2 {
+			if len(raw) < 5 || raw[0] != 23 {
+				t.Fatalf("stream %d: missing application TLS record %d", round.id, i+1)
+			}
+			n := 5 + int(binary.BigEndian.Uint16(raw[3:5]))
+			if n > len(raw) {
+				t.Fatalf("stream %d: truncated TLS record %d", round.id, i+1)
+			}
+			raw = raw[n:]
+		}
+		if len(raw) != 0 {
+			t.Fatalf("stream %d: unexpected TLS bytes after HEADERS and DATA", round.id)
+		}
+	}
+}
+
+func TestNginxH2InitialFlight(t *testing.T) {
+	ln, cfg := m3Listener(t)
+	cfg.MinVersion, cfg.MaxVersion = stdtls.VersionTLS13, stdtls.VersionTLS13
+	cfg.NextProtos = []string{"h2"}
+	dial := func(t *testing.T) (*stdtls.Conn, *m3ReadLog) {
+		t.Helper()
+		wire := &m3ReadLog{Conn: m3Dial(t, ln)}
+		conn := stdtls.Client(wire, cfg)
+		check(t, conn.Handshake())
+		wire.wire.Reset()
+		return conn, wire
+	}
+	for _, test := range []struct {
+		name        string
+		write       func(*bytes.Buffer, *http2.Framer) error
+		settingsAck bool
+		goAway      http2.ErrCode
+		recordSize  int
+	}{
+		{name: "idle client", recordSize: 57},
+		{
+			name: "preface and settings", settingsAck: true, recordSize: 66,
+			write: func(_ *bytes.Buffer, f *http2.Framer) error { return f.WriteSettings() },
+		},
+		{
+			name: "bad preface", goAway: http2.ErrCodeProtocol, recordSize: 74,
+			write: func(b *bytes.Buffer, _ *http2.Framer) error {
+				b.Reset()
+				b.WriteString("invalid HTTP/2 preface")
+				return nil
+			},
+		},
+		{
+			name: "settings then window overflow", settingsAck: true,
+			goAway: http2.ErrCodeFlowControl, recordSize: 83,
+			write: func(_ *bytes.Buffer, f *http2.Framer) error {
+				if err := f.WriteSettings(); err != nil {
+					return err
+				}
+				return f.WriteWindowUpdate(0, 1<<31-1)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conn, wire := dial(t)
+			if test.write != nil {
+				var request bytes.Buffer
+				request.WriteString(http2.ClientPreface)
+				check(t, test.write(&request, http2.NewFramer(&request, nil)))
+				_, err := conn.Write(request.Bytes())
+				check(t, err)
+			}
+			// One TLS Read yields the plaintext from one application record.
+			var data [512]byte
+			n, err := conn.Read(data[:])
+			check(t, err)
+			assertFirstH2TLSRecord(t, wire.wire.Bytes(), test.recordSize)
+			fr := http2.NewFramer(nil, bytes.NewReader(data[:n]))
+			frame, err := fr.ReadFrame()
+			check(t, err)
+			if settings, ok := frame.(*http2.SettingsFrame); !ok || settings.IsAck() || settings.NumSettings() != 3 {
+				t.Fatalf("expected initial SETTINGS, got %v", frame)
+			}
+			frame, err = fr.ReadFrame()
+			check(t, err)
+			if window, ok := frame.(*http2.WindowUpdateFrame); !ok || window.StreamID != 0 || window.Increment != 2147418112 {
+				t.Fatalf("expected initial WINDOW_UPDATE, got %v", frame)
+			}
+			if test.settingsAck {
+				frame, err = fr.ReadFrame()
+				check(t, err)
+				if settings, ok := frame.(*http2.SettingsFrame); !ok || !settings.IsAck() {
+					t.Fatalf("expected SETTINGS ACK, got %v", frame)
+				}
+			}
+			if test.goAway != http2.ErrCodeNo {
+				frame, err = fr.ReadFrame()
+				check(t, err)
+				if goAway, ok := frame.(*http2.GoAwayFrame); !ok || goAway.ErrCode != test.goAway || goAway.LastStreamID != 0 {
+					t.Fatalf("expected GOAWAY %v, got %v", test.goAway, frame)
+				}
+			}
+			if _, err := fr.ReadFrame(); !errors.Is(err, io.EOF) {
+				t.Fatalf("unexpected data after initial flight: %v", err)
+			}
+		})
+	}
+
+	t.Run("partial settings then wait for server", func(t *testing.T) {
+		conn, wire := dial(t)
+		var request bytes.Buffer
+		request.WriteString(http2.ClientPreface)
+		check(t, http2.NewFramer(&request, nil).WriteSettings())
+		_, err := conn.Write(request.Next(len(http2.ClientPreface) + 1))
+		check(t, err)
+		fr := http2.NewFramer(nil, conn)
+		for range 2 {
+			_, err := fr.ReadFrame()
+			check(t, err)
+		}
+		assertFirstH2TLSRecord(t, wire.wire.Bytes(), 57)
+		_, err = conn.Write(request.Bytes())
+		check(t, err)
+		frame, err := fr.ReadFrame()
+		check(t, err)
+		if ack, ok := frame.(*http2.SettingsFrame); !ok || !ack.IsAck() {
+			t.Fatalf("expected SETTINGS ACK after completing the frame, got %v", frame)
+		}
+	})
+
+	t.Run("immediate corrupt ciphertext", func(t *testing.T) {
+		conn, wire := dial(t)
+		// Hand the server a full TLSCiphertext with an invalid authentication tag.
+		bad := [5 + 17]byte{23, 3, 3, 0, 17}
+		_, err := wire.Write(bad[:])
+		check(t, err)
+		var data [512]byte
+		n, err := conn.Read(data[:])
+		if n != 0 || err == nil || !strings.Contains(err.Error(), "bad record MAC") {
+			t.Fatalf("expected bad_record_mac before H2 data, got %d plaintext bytes and %v", n, err)
+		}
+		assertFirstH2TLSRecord(t, wire.wire.Bytes(), 19)
+		assertM3FIN(t, conn.NetConn())
+	})
+}
+
+func assertFirstH2TLSRecord(t *testing.T, wire []byte, want int) {
+	t.Helper()
+	// The two 266-byte NewSessionTicket records precede HTTP/2 output.
+	for range 2 {
+		if len(wire) < 271 || wire[0] != 23 || binary.BigEndian.Uint16(wire[3:5]) != 266 {
+			t.Fatal("missing post-handshake ticket record")
+		}
+		wire = wire[271:]
+	}
+	if len(wire) < 5 || wire[0] != 23 {
+		t.Fatal("missing encrypted TLS record after the tickets")
+	}
+	if got := int(binary.BigEndian.Uint16(wire[3:5])); got != want || len(wire) < 5+got {
+		t.Fatalf("first post-ticket TLS record payload = %d bytes (captured %d), want %d", got, len(wire)-5, want)
 	}
 }
 

@@ -82,6 +82,22 @@ func (hs *serverHandshakeState) handshake() error {
 	if err := hs.checkForResumption(); err != nil {
 		return err
 	}
+	if hs.sessionState == nil {
+		if err := hs.pickCipherSuite(); err != nil {
+			return err
+		}
+	}
+	if hs.ecdheOk && len(hs.clientHello.supportedPoints) > 0 {
+		// RFC 4492 requires support for uncompressed points. Some older
+		// OpenSSL clients also require the extension to be present.
+		hs.hello.supportedPoints = []uint8{pointFormatUncompressed}
+		if p := c.config.ServerProfile; c.vers == VersionTLS12 && p != nil && len(p.TLS12PointFormats) > 0 {
+			hs.hello.supportedPoints = nil
+			if hs.suite.flags&suiteECDHE != 0 {
+				hs.hello.supportedPoints = p.TLS12PointFormats
+			}
+		}
+	}
 	if hs.sessionState != nil {
 		// The client has included a session ticket and so we do an abbreviated handshake.
 		if err := hs.doResumeHandshake(); err != nil {
@@ -106,9 +122,6 @@ func (hs *serverHandshakeState) handshake() error {
 	} else {
 		// The client didn't include a session ticket, or it wasn't
 		// valid so we do a full handshake.
-		if err := hs.pickCipherSuite(); err != nil {
-			return err
-		}
 		if err := hs.doFullHandshake(); err != nil {
 			return err
 		}
@@ -294,15 +307,6 @@ func (hs *serverHandshakeState) processClientHello() error {
 	if err != nil {
 		c.sendAlert(alertMissingExtension)
 		return err
-	}
-
-	if hs.ecdheOk && len(hs.clientHello.supportedPoints) > 0 {
-		// Although omitting the ec_point_formats extension is permitted, some
-		// old OpenSSL version will refuse to handshake if not present.
-		//
-		// Per RFC 4492, section 5.1.2, implementations MUST support the
-		// uncompressed point format. See golang.org/issue/31943.
-		hs.hello.supportedPoints = []uint8{pointFormatUncompressed}
 	}
 
 	if priv, ok := hs.cert.PrivateKey.(crypto.Signer); ok {
@@ -614,6 +618,17 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 	}
 
 	hs.hello.ticketSupported = hs.clientHello.ticketSupported && !c.config.SessionTicketsDisabled
+	if p := c.config.ServerProfile; c.vers == VersionTLS12 && !hs.hello.ticketSupported && p != nil && p.TLS12SessionIDSize > 0 {
+		if p.TLS12SessionIDSize > 32 {
+			c.sendAlert(alertInternalError)
+			return errors.New("tls: TLS 1.2 session ID size exceeds 32 bytes")
+		}
+		hs.hello.sessionId = make([]byte, p.TLS12SessionIDSize)
+		if _, err := io.ReadFull(c.config.rand(), hs.hello.sessionId); err != nil {
+			c.sendAlert(alertInternalError)
+			return err
+		}
+	}
 	hs.hello.cipherSuite = hs.suite.id
 
 	hs.finishedHash = newFinishedHash(hs.c.vers, hs.suite)

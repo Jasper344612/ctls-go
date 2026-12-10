@@ -102,8 +102,16 @@ type ExtensionOrderPolicy struct {
 type TicketPolicy struct {
 	Count    int
 	Lifetime time.Duration
+	// SendWithoutPSKModes allows issuing TLS 1.3 tickets regardless of the client's PSK modes.
+	SendWithoutPSKModes bool
+	// NonceSize sets a fixed TLS 1.3 ticket nonce width in bytes.
+	NonceSize int
+	// IdentitySize pads built-in TLS 1.3 tickets when the state fits with padding.
+	IdentitySize int
 	// AfterClientFinished defers tickets until the peer Finished is verified.
 	AfterClientFinished bool
+	// Coalesce writes separately framed TLS 1.3 tickets in one transport write.
+	Coalesce bool
 	// ResumeCount overrides the ticket count on a resumed TLS 1.3 handshake.
 	ResumeCount int
 	// LimitResumedTickets enables ResumeCount, including a zero count.

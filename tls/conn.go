@@ -1076,6 +1076,9 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 			// Some TLS servers fail if the record version is
 			// greater than TLS 1.0 for the initial ClientHello.
 			vers = VersionTLS10
+			if p := c.config.ServerProfile; !c.isClient && typ == recordTypeAlert && p != nil && p.PreVersionAlertRecordVersion != 0 {
+				vers = p.PreVersionAlertRecordVersion
+			}
 		} else if vers == VersionTLS13 {
 			// TLS 1.3 froze the record layer version to 1.2.
 			// See RFC 8446, Section 5.1.
