@@ -34,6 +34,7 @@ type dialFunc = func(context.Context, string, string) (net.Conn, error)
 type options struct {
 	config      *tls.Config
 	h2          *profile.H2ClientProfile
+	http1Client *profile.HTTP1ClientProfile
 	h2Server    *profile.H2ServerProfile
 	http1Server *profile.HTTP1ServerProfile
 	dial        dialFunc
@@ -55,6 +56,7 @@ func WithProfile(id string) Option {
 			return fmt.Errorf("ctls: unknown profile %q", id)
 		}
 		o.config.ClientProfile, o.config.ServerProfile, o.h2 = p.Client, p.Server, p.H2Client
+		o.http1Client = p.HTTP1Client
 		o.h2Server, o.http1Server = p.H2Server, p.HTTP1Server
 		return nil
 	}

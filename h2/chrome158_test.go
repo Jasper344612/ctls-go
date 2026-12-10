@@ -133,3 +133,46 @@ func TestChrome158ResetAfterResponseDuringUpload(t *testing.T) {
 		})
 	}
 }
+
+func TestChrome158PathStaticNameIndex(t *testing.T) {
+	for _, tc := range []struct {
+		path      string
+		wantFirst byte
+	}{
+		{path: "/", wantFirst: 0x84},
+		{path: "/baseline", wantFirst: 0x04},
+		{path: "/index.html", wantFirst: 0x85},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			p := chrome.H2V158()
+			c, server, _ := pipe(t, p)
+			server.flight(t, p.InitialConnWindowUpdate)
+			ch := request(c, context.Background(), &h2.Request{
+				Authority: "ctls.test", Path: tc.path,
+			})
+			headers := readFrame[*http2.HeadersFrame](t, server)
+			block := headers.HeaderBlockFragment()
+			// Pseudo-headers order is :method, :authority, :scheme, :path.
+			// Skip :method (1 byte: 0x82), :authority (literal), and :scheme (1 byte: 0x87).
+			if len(block) < 5 || block[0] != 0x82 || block[1] != 0x41 {
+				t.Fatalf("unexpected HPACK prefix %x", block[:min(len(block), 8)])
+			}
+			n := int(block[2] & 0x7f)
+			pos := 3 + n
+			if pos+2 > len(block) || block[pos] != 0x87 {
+				t.Fatalf("unexpected :scheme byte at %d in %x", pos, block)
+			}
+			pos++
+			if got := block[pos]; got != tc.wantFirst {
+				t.Fatalf("path %q HPACK first byte = %#02x, want %#02x (block=%x)", tc.path, got, tc.wantFirst, block)
+			}
+			var respBlock bytes.Buffer
+			check(t, hpack.NewEncoder(&respBlock).WriteField(hpack.HeaderField{Name: ":status", Value: "200"}))
+			check(t, server.f.WriteHeaders(http2.HeadersFrameParam{
+				StreamID: headers.StreamID, BlockFragment: respBlock.Bytes(), EndHeaders: true, EndStream: true,
+			}))
+			resp := response(t, ch)
+			_ = resp.Body.Close()
+		})
+	}
+}

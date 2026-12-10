@@ -378,6 +378,17 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	if err := c.beforeClientHello(hello, hs.keyShareKeys, true); err != nil {
 		return err
 	}
+	if isInnerHello {
+		// Refresh the mirrored key shares before encoding the retry.
+		hs.hello.keyShares = hello.keyShares
+		if hello.profileWire != nil {
+			hs.hello.cookie = hello.cookie
+			hs.hello.earlyData = hello.earlyData
+			if err := prepareProfileECHInner(hs.hello, hello); err != nil {
+				return err
+			}
+		}
+	}
 	if binderTranscript != nil {
 		if err := computeAndUpdatePSK(hello, hs.binderKey, binderTranscript, hs.suite.finishedHash); err != nil {
 			return err
@@ -385,11 +396,6 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	}
 
 	if isInnerHello {
-		// Any extensions which have changed in hello, but are mirrored in the
-		// outer hello and compressed, need to be copied to the outer hello, so
-		// they can be properly decompressed by the server. For now, the only
-		// extension which may have changed is keyShares.
-		hs.hello.keyShares = hello.keyShares
 		hs.echContext.innerHello = hello
 		if err := transcriptMsg(hs.echContext.innerHello, hs.echContext.innerTranscript); err != nil {
 			return err

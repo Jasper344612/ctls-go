@@ -71,9 +71,10 @@ func readUint24LengthPrefixed(s *cryptobyte.String, out *[]byte) bool {
 }
 
 type clientHelloMsg struct {
-	profileWire            *clientHelloProfileWire
-	certificateCompression []uint16
-	duplicateExtension     bool
+	profileWire               *clientHelloProfileWire
+	profileECHOuterExtensions []uint16
+	certificateCompression    []uint16
+	duplicateExtension        bool
 
 	original                         []byte
 	vers                             uint16
@@ -108,6 +109,9 @@ type clientHelloMsg struct {
 }
 
 func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
+	isInner := echInner || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})
+	// Profiled ECH uses the actual outer extension order below.
+	compressOuter := echInner && m.profileWire == nil
 	var exts cryptobyte.Builder
 	if len(m.serverName) > 0 {
 		// RFC 6066, Section 3
@@ -121,7 +125,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		})
 	}
-	if len(m.supportedPoints) > 0 && !echInner {
+	if len(m.supportedPoints) > 0 && !isInner {
 		// RFC 4492, Section 5.1.2
 		exts.AddUint16(extensionSupportedPoints)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
@@ -130,14 +134,14 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		})
 	}
-	if m.ticketSupported && !echInner {
+	if m.ticketSupported && !isInner {
 		// RFC 5077, Section 3.2
 		exts.AddUint16(extensionSessionTicket)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
 			exts.AddBytes(m.sessionTicket)
 		})
 	}
-	if m.secureRenegotiationSupported && !echInner {
+	if m.secureRenegotiationSupported && !isInner {
 		// RFC 5746, Section 3.2
 		exts.AddUint16(extensionRenegotiationInfo)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
@@ -146,7 +150,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		})
 	}
-	if m.extendedMasterSecret && !echInner {
+	if m.extendedMasterSecret && !isInner {
 		// RFC 7627
 		exts.AddUint16(extensionExtendedMasterSecret)
 		exts.AddUint16(0) // empty extension_data
@@ -181,7 +185,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	var echOuterExts []uint16
 	if m.ocspStapling {
 		// RFC 4366, Section 3.6
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionStatusRequest)
 		} else {
 			exts.AddUint16(extensionStatusRequest)
@@ -194,7 +198,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.supportedCurves) > 0 {
 		// RFC 4492, sections 5.1.1 and RFC 8446, Section 4.2.7
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionSupportedCurves)
 		} else {
 			exts.AddUint16(extensionSupportedCurves)
@@ -209,7 +213,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.supportedSignatureAlgorithms) > 0 {
 		// RFC 5246, Section 7.4.1.4.1
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionSignatureAlgorithms)
 		} else {
 			exts.AddUint16(extensionSignatureAlgorithms)
@@ -224,7 +228,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.supportedSignatureAlgorithmsCert) > 0 {
 		// RFC 8446, Section 4.2.3
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionSignatureAlgorithmsCert)
 		} else {
 			exts.AddUint16(extensionSignatureAlgorithmsCert)
@@ -239,7 +243,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.alpnProtocols) > 0 {
 		// RFC 7301, Section 3.1
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionALPN)
 		} else {
 			exts.AddUint16(extensionALPN)
@@ -256,7 +260,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.supportedVersions) > 0 {
 		// RFC 8446, Section 4.2.1
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionSupportedVersions)
 		} else {
 			exts.AddUint16(extensionSupportedVersions)
@@ -271,7 +275,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.cookie) > 0 {
 		// RFC 8446, Section 4.2.2
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionCookie)
 		} else {
 			exts.AddUint16(extensionCookie)
@@ -284,7 +288,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.keyShares) > 0 {
 		// RFC 8446, Section 4.2.8
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionKeyShare)
 		} else {
 			exts.AddUint16(extensionKeyShare)
@@ -302,7 +306,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 	}
 	if len(m.pskModes) > 0 {
 		// RFC 8446, Section 4.2.9
-		if echInner {
+		if compressOuter {
 			echOuterExts = append(echOuterExts, extensionPSKModes)
 		} else {
 			exts.AddUint16(extensionPSKModes)
@@ -313,18 +317,11 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		}
 	}
-	if len(echOuterExts) > 0 && echInner {
-		exts.AddUint16(extensionECHOuterExtensions)
-		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
-			exts.AddUint8LengthPrefixed(func(exts *cryptobyte.Builder) {
-				for _, e := range echOuterExts {
-					exts.AddUint16(e)
-				}
-			})
-		})
+	if len(echOuterExts) > 0 {
+		addECHOuterExtensions(&exts, echOuterExts)
 	}
 	// pre_shared_key must be the last extension
-	if len(m.pskIdentities) > 0 && (m.profileWire != nil || echInner || len(m.encryptedClientHello) == 0 || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})) {
+	if len(m.pskIdentities) > 0 {
 		// RFC 8446, Section 4.2.11
 		exts.AddUint16(extensionPreSharedKey)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
@@ -350,14 +347,20 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 		return nil, err
 	}
 
-	if !echInner && m.profileWire != nil {
+	if m.profileWire != nil {
 		// BoringSSL extensions.cc:ssl_add_clienthello_tlsext receives the
 		// ClientHello length through the extension-vector prefix.
 		headerLen := 4 + 2 + 32 + 1 + len(m.sessionId) + 2 + 2*len(m.cipherSuites) +
 			1 + len(m.compressionMethods) + 2
-		extBytes, err = m.profileWire.marshalExtensions(extBytes, m.certificateCompression, headerLen)
+		extBytes, err = m.profileWire.marshalExtensions(extBytes, m.certificateCompression, headerLen, isInner)
 		if err != nil {
 			return nil, err
+		}
+		if isInner && len(m.profileECHOuterExtensions) > 0 {
+			extBytes, err = marshalProfileECHInnerExtensions(extBytes, m.profileECHOuterExtensions, echInner)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -716,6 +719,8 @@ func (m *clientHelloMsg) originalBytes() []byte {
 
 func (m *clientHelloMsg) clone() *clientHelloMsg {
 	return &clientHelloMsg{
+		profileWire:                      m.profileWire,
+		profileECHOuterExtensions:        slices.Clone(m.profileECHOuterExtensions),
 		certificateCompression:           slices.Clone(m.certificateCompression),
 		original:                         slices.Clone(m.original),
 		vers:                             m.vers,

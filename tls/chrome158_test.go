@@ -152,7 +152,7 @@ func TestChrome158ClientHelloPadding(t *testing.T) {
 		{[]byte{0, 18, 0, 1, 0}, []byte{0, 18, 0, 1, 0}},
 		{[]byte{0, 18, 0, 0}, []byte{0, 18, 0, 0, 0, 21, 0, 1, 0}},
 	} {
-		got, err := wire.marshalExtensions(tc.encoded, nil, 256-len(tc.encoded))
+		got, err := wire.marshalExtensions(tc.encoded, nil, 256-len(tc.encoded), false)
 		if err != nil || !bytes.Equal(got, tc.want) {
 			t.Fatalf("padding of %x = %x, want %x, err %v", tc.encoded, got, tc.want, err)
 		}

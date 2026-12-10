@@ -170,6 +170,7 @@ func (c *ClientConn) writeHeaders(f *http2.Framer, s *stream) error {
 		if literal {
 			withoutIndexing(c.headerBlock.Bytes()[start:])
 		}
+		normalizeStaticNameIndex(c.headerBlock.Bytes()[start:])
 	}
 
 	params := http2.HeadersFrameParam{StreamID: s.id, EndStream: s.localEnd}
@@ -212,19 +213,61 @@ func writeHeaderFrame(f *http2.Framer, params http2.HeadersFrameParam, priority 
 	return f.WriteRawFrame(http2.FrameHeaders, flags, params.StreamID, payload)
 }
 
+func skipTableSizeUpdates(encoded []byte) []byte {
+	for len(encoded) > 0 && encoded[0]&0xe0 == 0x20 {
+		size := encoded[0] & 0x1f
+		encoded = encoded[1:]
+		if size == 0x1f {
+			for len(encoded) > 0 && encoded[0]&0x80 != 0 {
+				encoded = encoded[1:]
+			}
+			if len(encoded) > 0 {
+				encoded = encoded[1:]
+			}
+		}
+	}
+	return encoded
+}
+
 // hpack.Encoder exposes never-indexed literals. The without-indexing wire
 // form differs by one bit and has identical table behavior. An optional
 // leading table-size update uses an HPACK 5-bit prefix integer.
 func withoutIndexing(encoded []byte) {
-	for encoded[0]&0xe0 == 0x20 {
-		size := encoded[0] & 0x1f
-		encoded = encoded[1:]
-		if size == 0x1f {
-			for encoded[0]&0x80 != 0 {
-				encoded = encoded[1:]
-			}
-			encoded = encoded[1:]
-		}
+	encoded = skipTableSizeUpdates(encoded)
+	if len(encoded) > 0 {
+		encoded[0] &^= 0x10
 	}
-	encoded[0] &^= 0x10
+}
+
+// normalizeStaticNameIndex rewrites RFC 7541 duplicate static-table name
+// indices emitted by x/net/http2/hpack (which overwrites by name in ascending
+// index order) to the first matching static-table index used by Chromium's
+// QUICHE HPACK encoder (e.g. :path 5 -> 4).
+func normalizeStaticNameIndex(encoded []byte) {
+	encoded = skipTableSizeUpdates(encoded)
+	if len(encoded) == 0 || encoded[0]&0x80 != 0 {
+		return
+	}
+	mask := byte(0x0f)
+	if encoded[0]&0x40 != 0 {
+		mask = 0x3f
+	}
+	idx := encoded[0] & mask
+	if idx == mask {
+		return // multi-byte index (>14 or >62) cannot be a duplicate static entry 2..14
+	}
+	var canonical byte
+	switch idx {
+	case 3:
+		canonical = 2 // :method
+	case 5:
+		canonical = 4 // :path
+	case 7:
+		canonical = 6 // :scheme
+	case 9, 10, 11, 12, 13, 14:
+		canonical = 8 // :status
+	default:
+		return
+	}
+	encoded[0] = (encoded[0] &^ mask) | canonical
 }

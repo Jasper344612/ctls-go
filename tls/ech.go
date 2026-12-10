@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"strings"
 
+	"ctls/profile"
+
 	"golang.org/x/crypto/cryptobyte"
 )
 
@@ -217,6 +219,102 @@ func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, e
 	return append(h, make([]byte, paddingLen)...), nil
 }
 
+func addECHOuterExtensions(b *cryptobyte.Builder, types []uint16) {
+	b.AddUint16(extensionECHOuterExtensions)
+	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+		b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
+			for _, id := range types {
+				b.AddUint16(id)
+			}
+		})
+	})
+}
+
+// prepareProfileECHInner selects byte-identical extensions in outer wire order,
+// before the inner transcript or PSK binder is computed.
+func prepareProfileECHInner(outer, inner *clientHelloMsg) error {
+	inner.profileECHOuterExtensions = nil
+	innerBytes, err := inner.marshal()
+	if err != nil {
+		return err
+	}
+	// The payload is sealed later. Its length can only affect padding,
+	// which is excluded from the references.
+	outerForComparison := *outer
+	outerForComparison.encryptedClientHello = []byte{byte(outerECHExt)}
+	outerBytes, err := outerForComparison.marshal()
+	if err != nil {
+		return err
+	}
+	innerExts, err := extractRawExtensions(innerBytes)
+	if err != nil {
+		return err
+	}
+	outerExts, err := extractRawExtensions(outerBytes)
+	if err != nil {
+		return err
+	}
+	innerData := make(map[uint16][]byte, len(innerExts))
+	for _, ext := range innerExts {
+		innerData[ext.extType] = ext.data
+	}
+
+	const maxReferences = 255 / 2 // uint8-length-prefixed vector of uint16 IDs
+	for _, ext := range outerExts {
+		switch ext.extType {
+		case extensionServerName, extensionEncryptedClientHello, extensionECHOuterExtensions,
+			extensionPreSharedKey, profile.ExtensionPadding:
+			continue
+		}
+		if data, ok := innerData[ext.extType]; ok && bytes.Equal(data, ext.data) {
+			inner.profileECHOuterExtensions = append(inner.profileECHOuterExtensions, ext.extType)
+			if len(inner.profileECHOuterExtensions) == maxReferences {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func marshalProfileECHInnerExtensions(extBytes []byte, outerTypes []uint16, encoded bool) ([]byte, error) {
+	exts, err := parseRawExtensions(cryptobyte.String(extBytes))
+	if err != nil {
+		return nil, err
+	}
+	var b cryptobyte.Builder
+	write := func(id uint16, data []byte) {
+		b.AddUint16(id)
+		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(data) })
+	}
+	shared := make(map[uint16][]byte, len(outerTypes))
+	for _, id := range outerTypes {
+		shared[id] = nil
+	}
+	var psk []byte
+	for _, ext := range exts {
+		if ext.extType == extensionPreSharedKey {
+			psk = ext.data
+		} else if _, ok := shared[ext.extType]; ok {
+			shared[ext.extType] = ext.data
+		} else {
+			write(ext.extType, ext.data)
+		}
+	}
+	// BoringSSL puts the contiguous shared block after the explicit extensions.
+	// Only EncodedClientHelloInner replaces it with references.
+	if encoded {
+		addECHOuterExtensions(&b, outerTypes)
+	} else {
+		for _, id := range outerTypes {
+			write(id, shared[id])
+		}
+	}
+	if psk != nil {
+		write(extensionPreSharedKey, psk)
+	}
+	return b.Bytes()
+}
+
 func skipUint8LengthPrefixed(s *cryptobyte.String) bool {
 	var skip uint8
 	if !s.ReadUint8(&skip) {
@@ -238,20 +336,24 @@ type rawExtension struct {
 	data    []byte
 }
 
-func extractRawExtensions(hello *clientHelloMsg) ([]rawExtension, error) {
-	s := cryptobyte.String(hello.original)
+func extractRawExtensions(hello []byte) ([]rawExtension, error) {
+	s := cryptobyte.String(hello)
 	if !s.Skip(4+2+32) || // header, version, random
 		!skipUint8LengthPrefixed(&s) || // session ID
 		!skipUint16LengthPrefixed(&s) || // cipher suites
 		!skipUint8LengthPrefixed(&s) { // compression methods
 		return nil, errors.New("tls: malformed outer client hello")
 	}
-	var rawExtensions []rawExtension
 	var extensions cryptobyte.String
 	if !s.ReadUint16LengthPrefixed(&extensions) {
 		return nil, errors.New("tls: malformed outer client hello")
 	}
 
+	return parseRawExtensions(extensions)
+}
+
+func parseRawExtensions(extensions cryptobyte.String) ([]rawExtension, error) {
+	var rawExtensions []rawExtension
 	for !extensions.Empty() {
 		var extension uint16
 		var extData cryptobyte.String
@@ -294,7 +396,7 @@ func decodeInnerClientHello(outer *clientHelloMsg, encoded []byte) (*clientHello
 		}
 	}
 
-	rawOuterExts, err := extractRawExtensions(outer)
+	rawOuterExts, err := extractRawExtensions(outer.original)
 	if err != nil {
 		return nil, err
 	}

@@ -158,6 +158,11 @@ func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (cli
 		padding: c.quic == nil, rawExtensions: cloneProfileRawExtensions(p.RawExtensions),
 		disableLegacyPadding: p.ExtensionOrder.DisableLegacyPadding,
 	}
+	if c.config.EncryptedClientHelloConfigList != nil {
+		wire.rawExtensions = slices.DeleteFunc(wire.rawExtensions, func(ext profile.RawExtension) bool {
+			return ext.Type == extensionEncryptedClientHello
+		})
+	}
 	wire.permutation = extensionPermutation(shuffleSeed, wire.rawExtensions)
 
 	if p.GREASE.LeadingExtension {
@@ -186,7 +191,7 @@ func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (cli
 		hello.keyShares = append([]keyShare{{CurveID(greaseValue(seed[3])), []byte{0}}}, hello.keyShares...)
 	}
 	hello.profileWire = wire
-	if len(p.ECHGREASE.PayloadSizes) != 0 && maxVersion >= VersionTLS13 {
+	if c.config.EncryptedClientHelloConfigList == nil && len(p.ECHGREASE.PayloadSizes) != 0 && maxVersion >= VersionTLS13 {
 		var choiceBytes [8]byte
 		if _, err := io.ReadFull(c.config.rand(), choiceBytes[:]); err != nil {
 			return nil, err
@@ -310,7 +315,7 @@ func cloneProfileRawExtensions(in []profile.RawExtension) []profile.RawExtension
 	return out
 }
 
-func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []uint16, headerLen int) ([]byte, error) {
+func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []uint16, headerLen int, echInner bool) ([]byte, error) {
 	type extension struct {
 		id   uint16
 		data []byte
@@ -366,6 +371,9 @@ func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []
 			return nil, fmt.Errorf("tls: duplicate ClientHello extension %d", ext.id)
 		}
 		seen[ext.id] = true
+	}
+	if echInner && seen[extensionECHOuterExtensions] {
+		return nil, errors.New("tls: profile extension conflicts with ech_outer_extensions")
 	}
 	if w.padding && seen[profile.ExtensionPadding] {
 		return nil, errors.New("tls: raw padding extension conflicts with automatic padding")
@@ -437,7 +445,7 @@ func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []
 		write(w.trailing, []byte{0})
 	}
 
-	if w.padding && !w.retry {
+	if w.padding && !w.retry && !echInner {
 		paddingLen := 0
 		currentLen := headerLen + encodedLen + extensionWireLen(psk)
 		// Match extensions.cc:ssl_add_clienthello_tlsext, including its

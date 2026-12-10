@@ -88,7 +88,8 @@ func H2V158() *profile.H2ClientProfile {
 }
 
 func init() {
-	if err := profile.Register(profile.Profile{ID: V158ID, Client: V158(), H2Client: H2V158()}); err != nil {
+	h2 := H2V158()
+	if err := profile.Register(profile.Profile{ID: V158ID, Client: V158(), H2Client: h2, HTTP1Client: http1Profile(h2)}); err != nil {
 		panic(err)
 	}
 }

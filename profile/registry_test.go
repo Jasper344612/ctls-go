@@ -82,8 +82,8 @@ func TestRegistryCloneIsolation(t *testing.T) {
 
 func TestChrome158RegistrationAndClone(t *testing.T) {
 	p, ok := profile.Get("chrome/158")
-	if !ok || p.ID != chrome.V158ID || p.Client == nil || p.H2Client == nil {
-		t.Fatal("chrome/158 is missing its TLS or HTTP/2 profile")
+	if !ok || p.ID != chrome.V158ID || p.Client == nil || p.H2Client == nil || p.HTTP1Client == nil || len(p.HTTP1Client.HeaderOrder) == 0 {
+		t.Fatal("chrome/158 is missing its TLS, HTTP/2, or HTTP/1.1 profile")
 	}
 	if !slices.Contains(profile.List(), chrome.V158ID) {
 		t.Fatal("chrome/158 is missing from List")
@@ -94,8 +94,10 @@ func TestChrome158RegistrationAndClone(t *testing.T) {
 		p.Client.RawExtensions[0].Data[0] ^= 0xff
 		p.H2Client.DefaultHeaders[0].Value = "changed"
 		p.H2Client.InitialSettings[0].Value = 0
+		p.HTTP1Client.HeaderOrder[0] = "changed"
 	}
 	want := profile.Profile{ID: chrome.V158ID, Client: chrome.V158(), H2Client: chrome.H2V158()}.Clone()
+	want.HTTP1Client = &profile.HTTP1ClientProfile{HeaderOrder: slices.Clone(p.HTTP1Client.HeaderOrder)}
 	update(p.Clone())
 	if !reflect.DeepEqual(p, want) {
 		t.Fatal("Clone returned shared profile data")

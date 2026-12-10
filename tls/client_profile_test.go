@@ -200,7 +200,7 @@ func TestBoringSSLExtensionPaddingBoundaries(t *testing.T) {
 		{508, 513}, {511, 516}, {512, 512},
 	} {
 		wire := &clientHelloProfileWire{padding: true}
-		got, err := wire.marshalExtensions(input, nil, tc.length-len(input))
+		got, err := wire.marshalExtensions(input, nil, tc.length-len(input), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,7 +233,7 @@ func TestBoringSSLExtensionPaddingBoundaries(t *testing.T) {
 	// BoringSSL extensions.cc:ssl_add_clienthello_tlsext suppresses this
 	// compatibility padding after HelloRetryRequest.
 	retryWire := &clientHelloProfileWire{padding: true, retry: true}
-	retry, err := retryWire.marshalExtensions(input, nil, 256-len(input))
+	retry, err := retryWire.marshalExtensions(input, nil, 256-len(input), false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -48,13 +48,8 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, clientKeyShares, *echClientCo
 	}
 
 	nextProtos := config.NextProtos
-	if p := config.ClientProfile; p != nil {
-		if config.EncryptedClientHelloConfigList != nil {
-			return nil, nil, nil, errors.New("tls: explicit ECH configuration cannot be combined with a client profile")
-		}
-		if p.ALPN != nil {
-			nextProtos = p.ALPN
-		}
+	if p := config.ClientProfile; p != nil && p.ALPN != nil {
+		nextProtos = p.ALPN
 	}
 	if config.BeforeClientHelloMarshal != nil && config.EncryptedClientHelloConfigList != nil {
 		return nil, nil, nil, errors.New("tls: explicit ECH configuration cannot be combined with a ClientHello hook")
@@ -187,14 +182,14 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, clientKeyShares, *echClientCo
 			return nil, nil, nil, errors.New("tls: EncryptedClientHelloConfigList contains no valid configs")
 		}
 		ech = &echClientContext{config: echConfig, kdfID: kdf.ID(), aeadID: aead.ID()}
-		hello.encryptedClientHello = []byte{1} // indicate inner hello
-		// We need to explicitly set these 1.2 fields to nil, as we do not
-		// marshal them when encoding the inner hello, otherwise transcripts
-		// will later mismatch.
-		hello.supportedPoints = nil
-		hello.ticketSupported = false
-		hello.secureRenegotiationSupported = false
-		hello.extendedMasterSecret = false
+		hello.encryptedClientHello = []byte{byte(innerECHExt)}
+		if hello.profileWire == nil {
+			// Preserve the unprofiled outer hello's TLS 1.3 extension set.
+			hello.supportedPoints = nil
+			hello.ticketSupported = false
+			hello.secureRenegotiationSupported = false
+			hello.extendedMasterSecret = false
+		}
 
 		info := append([]byte("tls ech\x00"), ech.config.raw...)
 		ech.encapsulatedKey, ech.hpkeContext, err = hpke.NewSender(echPK, kdf, aead, info)
@@ -259,16 +254,15 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	if err := c.beforeClientHello(hello, keyShareKeys, false); err != nil {
 		return err
 	}
-	if binderKey != nil {
-		suite := cipherSuiteTLS13ByID(session.cipherSuite)
-		if err := computeAndUpdatePSK(hello, binderKey, suite.hash.New(), suite.finishedHash); err != nil {
-			return err
-		}
-	}
 
+	binderHello := hello
 	if ech != nil {
 		// Split hello into inner and outer
 		ech.innerHello = hello.clone()
+		binderHello = ech.innerHello
+		// The real PSK identity and binder belong only in the inner hello.
+		hello.pskIdentities = nil
+		hello.pskBinders = nil
 
 		// Overwrite the server name in the outer hello with the public facing
 		// name.
@@ -284,6 +278,19 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 		// work around _possibly_ broken middleboxes, but there is little-to-no
 		// evidence that this is actually a problem.
 
+		if hello.profileWire != nil {
+			if err := prepareProfileECHInner(hello, ech.innerHello); err != nil {
+				return err
+			}
+		}
+	}
+	if binderKey != nil {
+		suite := cipherSuiteTLS13ByID(session.cipherSuite)
+		if err := computeAndUpdatePSK(binderHello, binderKey, suite.hash.New(), suite.finishedHash); err != nil {
+			return err
+		}
+	}
+	if ech != nil {
 		if err := computeAndUpdateOuterECHExtension(hello, ech.innerHello, ech, true); err != nil {
 			return err
 		}

@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -405,4 +406,183 @@ func TestDialContextFatalAlertClosesWithFIN(t *testing.T) {
 	t.Run("wrong_san_fin", func(t *testing.T) {
 		runCase(t, ctls.WithServerName("wrong."+testHost), ctls.WithRootCAs(pool))
 	})
+}
+
+func TestHTTP1FallbackUsesProfileDefaultHeaders(t *testing.T) {
+	cfg, roots := certificate(t)
+	gotHeaders := make(chan http.Header, 1)
+	tr, err := ctls.NewTransport(
+		ctls.WithProfile("chrome/158"), ctls.WithRootCAs(roots),
+		ctls.WithDialer(func(context.Context, string, string) (net.Conn, error) {
+			client, server := pipe(t)
+			go func() {
+				defer server.Close()
+				srv, err := ctls.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotHeaders <- r.Header.Clone()
+					_, _ = w.Write([]byte("ok"))
+				}), ctls.WithTLSConfig(cfg), ctls.WithALPN("http/1.1"))
+				if err != nil {
+					return
+				}
+				_ = srv.ServeConn(server)
+			}()
+			return client, nil
+		}),
+	)
+	check(t, err)
+	defer tr.CloseIdleConnections()
+
+	req, err := http.NewRequest(http.MethodGet, "https://"+testHost+"/baseline", nil)
+	check(t, err)
+	req.Header.Set("Accept-Language", "zh-CN")
+	resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(req)
+	check(t, err)
+	_ = resp.Body.Close()
+
+	if len(req.Header) != 1 || req.Header.Get("Accept-Language") != "zh-CN" {
+		t.Fatalf("caller request header mutated: %v", req.Header)
+	}
+	seen := <-gotHeaders
+	if !strings.Contains(seen.Get("User-Agent"), "HeadlessChrome/158.0.0.0") {
+		t.Fatalf("User-Agent = %q, want HeadlessChrome/158.0.0.0", seen.Get("User-Agent"))
+	}
+	if seen.Get("Sec-Fetch-Dest") != "document" || seen.Get("Accept-Language") != "zh-CN" {
+		t.Fatalf("unexpected HTTP/1.1 headers: %v", seen)
+	}
+}
+
+func TestHTTP1FallbackWireHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		profile string
+		order   []string
+	}{
+		{"chrome/133", []string{
+			"Host", "Connection", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "Accept-Language",
+			"Upgrade-Insecure-Requests", "User-Agent", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode",
+			"Sec-Fetch-User", "Sec-Fetch-Dest", "Accept-Encoding",
+		}},
+		{"chrome/158", []string{
+			"Host", "Connection", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+			"Upgrade-Insecure-Requests", "User-Agent", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode",
+			"Sec-Fetch-User", "Sec-Fetch-Dest", "Accept-Encoding", "Accept-Language",
+		}},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			cfg, roots := certificate(t)
+			cfg.NextProtos = []string{"http/1.1"}
+			var dials atomic.Int32
+			wireHeads := make(chan string, 3)
+			serverDone := make(chan error, 1)
+			tr, err := ctls.NewTransport(ctls.WithProfile(tc.profile), ctls.WithRootCAs(roots),
+				ctls.WithDialer(func(context.Context, string, string) (net.Conn, error) {
+					if dials.Add(1) != 1 {
+						return nil, errors.New("expected to reuse the HTTP/1.1 connection")
+					}
+					client, server := pipe(t)
+					go func() {
+						defer server.Close()
+						serverDone <- captureHTTP1Fallback(tls.Server(server, cfg), wireHeads)
+					}()
+					return client, nil
+				}))
+			check(t, err)
+			defer tr.CloseIdleConnections()
+			client := &http.Client{Transport: tr}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+testHost+"/baseline", nil)
+			check(t, err)
+			req.Header = nil
+			resp, err := tr.RoundTrip(req)
+			check(t, err)
+			check(t, resp.Body.Close())
+			if resp.Request != req || req.Header != nil {
+				t.Fatalf("request identity or caller header changed: resp.Request == req: %v, header: %v", resp.Request == req, req.Header)
+			}
+			if names := http1WireHeaderNames(t, <-wireHeads, "GET /baseline HTTP/1.1\r\nHost: ctls.test\r\nConnection: keep-alive\r\n"); !slices.Equal(names, tc.order) {
+				t.Fatalf("HTTP/1.1 wire header names = %v, want %v", names, tc.order)
+			}
+
+			var redirect *http.Request
+			client.CheckRedirect = func(next *http.Request, _ []*http.Request) error {
+				redirect = next
+				next.Header.Set("Connection", "close")
+				return nil
+			}
+			body := "body with \r\n\r\n inside"
+			post, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+testHost+"/redirect", strings.NewReader(body))
+			check(t, err)
+			post.ContentLength = -1
+			post.Header["accept-language"] = []string{"en-US"}
+			post.Header.Set("Priority", "u=7")
+			post.Header.Set("X-Large", strings.Repeat("x", 5000)) // crosses the transport's write buffer
+			originalHeaders := post.Header.Clone()
+			resp, err = client.Do(post)
+			check(t, err)
+			echo, err := io.ReadAll(resp.Body)
+			check(t, err)
+			check(t, resp.Body.Close())
+			check(t, <-serverDone)
+			if resp.Request != redirect || redirect == nil || string(echo) != body || !reflect.DeepEqual(post.Header, originalHeaders) {
+				t.Fatalf("redirect lost request identity, body, or caller headers: redirected=%v body=%q headers unchanged=%v",
+					resp.Request == redirect, echo, reflect.DeepEqual(post.Header, originalHeaders))
+			}
+			for _, wantPrefix := range []string{
+				"POST /redirect HTTP/1.1\r\nHost: ctls.test\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n",
+				"POST /echo HTTP/1.1\r\nHost: ctls.test\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n",
+			} {
+				head := <-wireHeads
+				http1WireHeaderNames(t, head, wantPrefix)
+				if strings.Count(head, "\r\nAccept-Language:") != 1 || !strings.Contains(head, "\r\nAccept-Language: en-US\r\n") {
+					t.Fatal("wire request lost the caller's Accept-Language override")
+				}
+				if !strings.Contains(head, "\r\nPriority: u=7\r\n") {
+					t.Fatal("wire request lost the caller's explicit Priority header")
+				}
+			}
+		})
+	}
+}
+
+func captureHTTP1Fallback(conn net.Conn, wireHeads chan<- string) error {
+	var wire bytes.Buffer
+	reader := bufio.NewReader(io.TeeReader(conn, &wire))
+	for range 3 {
+		req, err := http.ReadRequest(reader)
+		if err != nil {
+			return err
+		}
+		body, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return err
+		}
+		head, _, _ := strings.Cut(wire.String(), "\r\n\r\n")
+		wireHeads <- head + "\r\n\r\n"
+		wire.Reset()
+		if req.URL.Path == "/redirect" {
+			_, err = io.WriteString(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n")
+		} else {
+			_, err = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func http1WireHeaderNames(t *testing.T, head, prefix string) []string {
+	t.Helper()
+	if !strings.HasPrefix(head, prefix) {
+		t.Fatalf("wire request prefix = %q, want %q", head[:min(len(head), len(prefix))], prefix)
+	}
+	lines := strings.Split(strings.TrimSuffix(head, "\r\n\r\n"), "\r\n")
+	names := make([]string, 0, len(lines)-1)
+	for _, line := range lines[1:] {
+		name, _, _ := strings.Cut(line, ":")
+		names = append(names, name)
+	}
+	return names
 }

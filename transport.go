@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"sync"
@@ -14,14 +15,20 @@ import (
 
 	"ctls/h2"
 	"ctls/tls"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Transport sends HTTPS requests using ctls and dispatches them to HTTP/2
 // or HTTP/1.1 based on the negotiated ALPN. Plain HTTP uses net/http.
+// Profiled HTTP/1.1 and HTTP/2 requests use the profile's Accept-Encoding
+// header by default and return Response.Body without automatic decompression.
 // A Transport must be constructed with NewTransport and may be shared.
 type Transport struct {
-	h1 *http.Transport
-	h2 *h2.RoundTripper
+	h1        *http.Transport
+	h2        *h2.RoundTripper
+	h1Headers http.Header
+	h1Order   map[string]h1HeaderField
 
 	mu          sync.Mutex
 	preferHTTP1 map[string]bool
@@ -50,13 +57,44 @@ func NewTransport(opts ...Option) (*Transport, error) {
 	}
 
 	t := &Transport{preferHTTP1: make(map[string]bool)}
+	if o.http1Client != nil || o.h2 != nil && len(o.h2.DefaultHeaders) > 0 {
+		t.h1Headers = make(http.Header)
+		if o.h2 != nil {
+			for _, h := range o.h2.DefaultHeaders {
+				name := http.CanonicalHeaderKey(h.Name)
+				if name == "" || name == "Host" || name == "Priority" || strings.HasPrefix(name, ":") {
+					continue
+				}
+				t.h1Headers.Set(name, h.Value)
+			}
+		}
+		if _, ok := t.h1Headers["Connection"]; !ok {
+			t.h1Headers.Set("Connection", "keep-alive")
+		}
+	}
+	if p := o.http1Client; p != nil && len(p.HeaderOrder) > 0 {
+		t.h1Order = make(map[string]h1HeaderField, len(p.HeaderOrder))
+		for _, name := range p.HeaderOrder {
+			if !httpguts.ValidHeaderFieldName(name) {
+				continue
+			}
+			key := strings.ToLower(name)
+			if _, exists := t.h1Order[key]; !exists {
+				t.h1Order[key] = h1HeaderField{name: name, rank: len(t.h1Order)}
+			}
+		}
+	}
 	t.h1 = &http.Transport{
 		DialContext:     o.dial,
 		MaxIdleConns:    100,
 		IdleConnTimeout: 90 * time.Second,
 	}
 	t.h1.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return o.dialHTTP(ctx, network, addr, false)
+		conn, err := o.dialHTTP(ctx, network, addr, false)
+		if err != nil || t.h1Order == nil {
+			return conn, err
+		}
+		return &h1HeaderConn{Conn: conn, order: t.h1Order}, nil
 	}
 	if o.h2 != nil && slices.Contains(protos, "h2") {
 		t.h2 = h2.NewRoundTripper(func(ctx context.Context, addr string) (net.Conn, error) {
@@ -73,7 +111,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("ctls: nil request")
 	}
 	if t.h2 == nil || req.URL == nil || req.URL.Scheme != "https" {
-		return t.h1.RoundTrip(req)
+		return t.roundTripH1(req)
 	}
 	authority := strings.ToLower(req.URL.Host)
 	t.mu.Lock()
@@ -90,11 +128,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			body = &routedBody{ReadCloser: attempt.Body}
 			attempt.Body = body
 		}
-		var rt http.RoundTripper = t.h1
+		var resp *http.Response
+		var err error
 		if useH2 {
-			rt = t.h2
+			resp, err = t.h2.RoundTrip(attempt)
+		} else {
+			resp, err = t.roundTripH1(attempt)
 		}
-		resp, err := rt.RoundTrip(attempt)
 		if errors.Is(err, errSwitchProtocol) && try == 0 && req.Context().Err() == nil &&
 			(body == nil || body.detach()) {
 			useH2 = !useH2
@@ -115,6 +155,39 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return resp, err
 	}
+}
+
+func (t *Transport) roundTripH1(req *http.Request) (*http.Response, error) {
+	if len(t.h1Headers) == 0 || req.URL == nil || req.URL.Scheme != "https" {
+		return t.h1.RoundTrip(req)
+	}
+	ctx := req.Context()
+	if t.h1Order != nil {
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			if conn, ok := info.Conn.(*h1HeaderConn); ok {
+				conn.header = []byte{}
+			}
+		}})
+	}
+	cloned := req.WithContext(ctx)
+	cloned.Header = make(http.Header, len(req.Header)+len(t.h1Headers))
+	for name, values := range req.Header {
+		name = http.CanonicalHeaderKey(name)
+		cloned.Header[name] = append(cloned.Header[name], values...)
+	}
+	for name, values := range t.h1Headers {
+		if name == "Connection" && req.Close {
+			continue
+		}
+		if _, ok := cloned.Header[name]; !ok {
+			cloned.Header[name] = slices.Clone(values)
+		}
+	}
+	resp, err := t.h1.RoundTrip(cloned)
+	if resp != nil {
+		resp.Request = req
+	}
+	return resp, err
 }
 
 // CloseIdleConnections closes idle HTTP/1.1 and HTTP/2 connections.
