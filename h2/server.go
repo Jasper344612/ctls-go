@@ -242,7 +242,7 @@ func (c *serverConn) receive(input serverFrame) error {
 	case *http2.WindowUpdateFrame:
 		return c.updateWindow(id, int64(f.Increment))
 	case *http2.RSTStreamFrame:
-		if id > c.lastStream && c.profile.FastCloseOnError {
+		if id > c.lastStream && !c.profile.IgnoreUnknownStreamRST {
 			return http2.ConnectionError(http2.ErrCodeProtocol)
 		}
 		c.remove(id)

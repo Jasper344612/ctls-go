@@ -10,6 +10,7 @@ type H2ServerProfile struct {
 	IgnoreUnsolicitedPingAck bool
 	MissingMethodStatus      int
 	FastCloseOnError         bool
+	IgnoreUnknownStreamRST   bool
 }
 
 func (p *H2ServerProfile) Clone() *H2ServerProfile {

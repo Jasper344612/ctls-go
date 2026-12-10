@@ -91,9 +91,9 @@ func h2Server() *profile.H2ServerProfile {
 		// ngx_http_v2.c:ngx_http_v2_construct_request_line finalizes with 400.
 		MissingMethodStatus: 400,
 		// ngx_http_v2.c:ngx_http_v2_finalize_connection flushes GOAWAY.
-		// M3 also uses this path for idle-stream frames, including RST_STREAM
-		// which ngx_http_v2_state_rst_stream otherwise ignores.
 		FastCloseOnError: true,
+		// ngx_http_v2.c:ngx_http_v2_state_rst_stream ignores unknown non-zero stream IDs.
+		IgnoreUnknownStreamRST: true,
 	}
 }
 

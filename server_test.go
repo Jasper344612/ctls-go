@@ -361,9 +361,6 @@ func TestM3H2FastClose(t *testing.T) {
 		{"connection overflow", http2.ErrCodeFlowControl, func(f *http2.Framer) error {
 			return f.WriteWindowUpdate(0, 1<<31-1)
 		}},
-		{"idle stream", http2.ErrCodeProtocol, func(f *http2.Framer) error {
-			return f.WriteRSTStream(1, http2.ErrCodeCancel)
-		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			conn, wire, fr := m3H2(t, ln, cfg)
@@ -388,4 +385,22 @@ func TestM3H2FastClose(t *testing.T) {
 			assertM3FIN(t, conn.NetConn())
 		})
 	}
+
+	t.Run("idle stream rst ignored", func(t *testing.T) {
+		_, _, fr := m3H2(t, ln, cfg)
+		check(t, fr.WriteSettings())
+		frame, err := fr.ReadFrame()
+		check(t, err)
+		if ack, ok := frame.(*http2.SettingsFrame); !ok || !ack.IsAck() {
+			t.Fatalf("expected SETTINGS ACK, got %v", frame)
+		}
+		check(t, fr.WriteRSTStream(1, http2.ErrCodeCancel))
+		ping := [8]byte{9, 8, 7, 6, 5, 4, 3, 2}
+		check(t, fr.WritePing(false, ping))
+		frame, err = fr.ReadFrame()
+		check(t, err)
+		if pong, ok := frame.(*http2.PingFrame); !ok || !pong.IsAck() || pong.Data != ping {
+			t.Fatalf("expected PING ACK after ignored idle RST_STREAM, got %v", frame)
+		}
+	})
 }
