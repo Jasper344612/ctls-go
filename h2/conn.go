@@ -512,6 +512,15 @@ func (c *ClientConn) handleFrameLocked(frame http2.Frame) {
 		if s == nil {
 			return
 		}
+		if c.profile.Errors.PreserveCompletedResponseOnReset && s.remoteEnd {
+			// spdy_session.cc:OnRstStream lets the peer stop the upload
+			// while keeping its complete response readable.
+			if f.ErrCode == http2.ErrCodeNo || ((f.ErrCode == http2.ErrCodeCancel ||
+				f.ErrCode == http2.ErrCodeStreamClosed) && s.response.StatusCode >= 300) {
+				c.retireLocked(s, nil)
+				return
+			}
+		}
 		// spdy_session.cc:OnRstStream normally closes only the active stream.
 		action := c.profile.Errors.OnStreamReset
 		if action == profile.H2CloseOnHTTP11Required && f.ErrCode == http2.ErrCodeHTTP11Required {

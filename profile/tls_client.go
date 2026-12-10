@@ -16,6 +16,7 @@ const (
 // extension values are distinct. The leading extension is empty.
 type GREASEPolicy struct {
 	CipherSuite, SupportedGroup, SupportedVersion, KeyShare bool
+	SignatureScheme                                         bool
 	LeadingExtension, TrailingExtension                     bool
 }
 
@@ -41,15 +42,18 @@ type ALPSConfig struct {
 // TLSClientProfile describes the ClientHello and client-side stream behavior.
 // Nil version, cipher, group, signature and ALPN lists use the engine defaults.
 type TLSClientProfile struct {
-	Versions         []uint16
-	CipherSuites     []uint16
-	SupportedGroups  []uint16
-	KeyShareGroups   []uint16
-	SignatureSchemes []uint16
-	ALPN             []string
-	GREASE           GREASEPolicy
-	ECHGREASE        ECHGREASEPolicy
-	ALPS             ALPSConfig
+	Versions        []uint16
+	CipherSuites    []uint16
+	SupportedGroups []uint16
+	KeyShareGroups  []uint16
+	// IndependentKeyShares gives each configured group its own key, even
+	// when a hybrid group and its classical component are both offered.
+	IndependentKeyShares bool
+	SignatureSchemes     []uint16
+	ALPN                 []string
+	GREASE               GREASEPolicy
+	ECHGREASE            ECHGREASEPolicy
+	ALPS                 ALPSConfig
 	// CompatibilityExtensions enables the legacy and certificate-status
 	// extensions. Nil uses the engine defaults.
 	CompatibilityExtensions []uint16

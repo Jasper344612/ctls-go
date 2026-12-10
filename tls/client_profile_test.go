@@ -42,15 +42,20 @@ type chromeBaseline struct {
 
 func loadChromeBaseline(t *testing.T, capture, filename string) chromeBaseline {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(baselineDir, capture, filename+".profile.json"))
+	var baseline chromeBaseline
+	readCaptureJSON(t, filepath.Join(baselineDir, capture, filename+".profile.json"), &baseline)
+	return baseline
+}
+
+func readCaptureJSON(t *testing.T, path string, dest any) {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var baseline chromeBaseline
-	if err := json.Unmarshal(data, &baseline); err != nil {
+	if err := json.Unmarshal(data, dest); err != nil {
 		t.Fatal(err)
 	}
-	return baseline
 }
 
 func TestChrome133ClientHello(t *testing.T) {
@@ -312,6 +317,6 @@ func clientJA4(h *clientHelloMsg) string {
 		return strings.Join(codes, ",")
 	}
 	cipherHash := sha256.Sum256([]byte(hexList(ciphers)))
-	extHash := sha256.Sum256([]byte(hexList(extensions) + "_" + hexList(uint16s(h.supportedSignatureAlgorithms))))
+	extHash := sha256.Sum256([]byte(hexList(extensions) + "_" + hexList(withoutGREASE(h.supportedSignatureAlgorithms))))
 	return fmt.Sprintf("%s_%x_%x", prefix, cipherHash[:6], extHash[:6])
 }

@@ -22,15 +22,16 @@ type clientKeyShares map[CurveID]*keySharePrivateKeys
 // clientHelloProfileWire is generated once and reused for both ClientHellos.
 // In particular a retry never reshuffles or changes existing GREASE values.
 type clientHelloProfileWire struct {
-	order             []uint16
-	shuffle           bool
-	shuffleSeed       [32]byte
-	permutation       []uint16
-	leading, trailing uint16
-	alps              profile.ALPSConfig
-	rawExtensions     []profile.RawExtension
-	padding           bool
-	retry             bool
+	order                []uint16
+	shuffle              bool
+	shuffleSeed          [32]byte
+	permutation          []uint16
+	leading, trailing    uint16
+	alps                 profile.ALPSConfig
+	rawExtensions        []profile.RawExtension
+	padding              bool
+	disableLegacyPadding bool
+	retry                bool
 }
 
 func greaseValue(seed byte) uint16 {
@@ -121,7 +122,7 @@ func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (cli
 		if p.KeyShareGroups == nil {
 			keys, err = defaultClientKeyShares(hello, c.config.rand())
 		} else {
-			keys, err = profileClientKeyShares(hello, p.KeyShareGroups, c.config.rand())
+			keys, err = profileClientKeyShares(hello, p.KeyShareGroups, p.IndependentKeyShares, c.config.rand())
 		}
 		if err != nil {
 			return nil, err
@@ -155,6 +156,7 @@ func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (cli
 		alps: p.ALPS, order: slices.Clone(p.ExtensionOrder.Order),
 		shuffle: p.ExtensionOrder.Shuffle, shuffleSeed: shuffleSeed,
 		padding: c.quic == nil, rawExtensions: cloneProfileRawExtensions(p.RawExtensions),
+		disableLegacyPadding: p.ExtensionOrder.DisableLegacyPadding,
 	}
 	wire.permutation = extensionPermutation(shuffleSeed, wire.rawExtensions)
 
@@ -175,6 +177,10 @@ func (c *Conn) applyClientProfile(hello *clientHelloMsg, maxVersion uint16) (cli
 	}
 	if p.GREASE.SupportedVersion {
 		hello.supportedVersions = append([]uint16{greaseValue(seed[4])}, hello.supportedVersions...)
+	}
+	if p.GREASE.SignatureScheme && len(hello.supportedSignatureAlgorithms) > 0 {
+		hello.supportedSignatureAlgorithms = append(
+			[]SignatureScheme{SignatureScheme(greaseValue(seed[5]))}, hello.supportedSignatureAlgorithms...)
 	}
 	if p.GREASE.KeyShare && maxVersion >= VersionTLS13 {
 		hello.keyShares = append([]keyShare{{CurveID(greaseValue(seed[3])), []byte{0}}}, hello.keyShares...)
@@ -219,7 +225,7 @@ func defaultClientKeyShares(hello *clientHelloMsg, random io.Reader) (clientKeyS
 	return keys, nil
 }
 
-func profileClientKeyShares(hello *clientHelloMsg, groups []uint16, random io.Reader) (clientKeyShares, error) {
+func profileClientKeyShares(hello *clientHelloMsg, groups []uint16, independent bool, random io.Reader) (clientKeyShares, error) {
 	keys := make(clientKeyShares)
 	fallbackKeys := make(clientKeyShares)
 	for _, id := range groups {
@@ -247,8 +253,10 @@ func profileClientKeyShares(hello *clientHelloMsg, groups []uint16, random io.Re
 		}
 		hello.keyShares = append(hello.keyShares, shares[0])
 		keys[group] = priv
-		for _, share := range shares[1:] {
-			fallbackKeys[share.group] = priv
+		if !independent {
+			for _, share := range shares[1:] {
+				fallbackKeys[share.group] = priv
+			}
 		}
 	}
 	if len(hello.keyShares) == 0 {
@@ -438,7 +446,7 @@ func (w *clientHelloProfileWire) marshalExtensions(encoded []byte, algorithms []
 			paddingLen = 1
 			currentLen += 5
 		}
-		if currentLen > 0xff && currentLen < 0x200 {
+		if !w.disableLegacyPadding && currentLen > 0xff && currentLen < 0x200 {
 			if paddingLen != 0 {
 				currentLen -= 5
 			}

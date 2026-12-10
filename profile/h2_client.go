@@ -81,6 +81,9 @@ type H2ErrorPolicy struct {
 	InvalidSettings map[uint16]H2ErrorAction
 	OnGoAwayNoError H2GoAwayAction
 	OnStreamReset   H2ResetAction
+	// PreserveCompletedResponseOnReset accepts NO_ERROR after END_STREAM,
+	// and CANCEL or STREAM_CLOSED after END_STREAM with a status of 300+.
+	PreserveCompletedResponseOnReset bool
 	// Close controls the underlying shutdown for GOAWAY and stream draining.
 	Close CloseAction
 }

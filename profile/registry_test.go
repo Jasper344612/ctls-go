@@ -80,6 +80,33 @@ func TestRegistryCloneIsolation(t *testing.T) {
 	}
 }
 
+func TestChrome158RegistrationAndClone(t *testing.T) {
+	p, ok := profile.Get("chrome/158")
+	if !ok || p.ID != chrome.V158ID || p.Client == nil || p.H2Client == nil {
+		t.Fatal("chrome/158 is missing its TLS or HTTP/2 profile")
+	}
+	if !slices.Contains(profile.List(), chrome.V158ID) {
+		t.Fatal("chrome/158 is missing from List")
+	}
+	update := func(p profile.Profile) {
+		p.Client.GREASE.SignatureScheme = false
+		p.Client.SignatureSchemes[0] = 0
+		p.Client.RawExtensions[0].Data[0] ^= 0xff
+		p.H2Client.DefaultHeaders[0].Value = "changed"
+		p.H2Client.InitialSettings[0].Value = 0
+	}
+	want := profile.Profile{ID: chrome.V158ID, Client: chrome.V158(), H2Client: chrome.H2V158()}.Clone()
+	update(p.Clone())
+	if !reflect.DeepEqual(p, want) {
+		t.Fatal("Clone returned shared profile data")
+	}
+	update(p)
+	again, ok := profile.Get(chrome.V158ID)
+	if !ok || !reflect.DeepEqual(again, want) {
+		t.Fatal("Get returned shared registry data")
+	}
+}
+
 func mustGet(t *testing.T, r *profile.Registry, id string) profile.Profile {
 	t.Helper()
 	p, ok := r.Get(id)

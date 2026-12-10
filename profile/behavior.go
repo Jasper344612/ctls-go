@@ -90,6 +90,9 @@ const (
 type ExtensionOrderPolicy struct {
 	Order   []uint16
 	Shuffle bool
+	// DisableLegacyPadding skips padding ClientHellos in the 256–511 byte
+	// range. The workaround for a final empty extension still applies.
+	DisableLegacyPadding bool
 }
 
 type TicketPolicy struct {

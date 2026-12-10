@@ -70,7 +70,7 @@ func pipe(t *testing.T) (net.Conn, net.Conn) {
 }
 
 func TestProfilesAndALPNIsolation(t *testing.T) {
-	for _, id := range []string{"chrome/133", "nginx/1.31-openssl3.5"} {
+	for _, id := range []string{"chrome/133", "chrome/158", "nginx/1.31-openssl3.5"} {
 		if !slices.Contains(ctls.Profiles(), id) {
 			t.Fatalf("built-in profile %q is missing", id)
 		}

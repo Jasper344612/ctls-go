@@ -158,9 +158,21 @@ func expectPayload(conn io.Reader, want string) error {
 }
 
 func TestTLS13ResumeWithStandardServer(t *testing.T) {
+	hello := testTLS13ResumeWithStandardServer(t, chrome.V133(), X25519MLKEM768)
+	base := loadChromeBaseline(t, "psk-chrome-1", "conn-002")
+	if got := clientJA4(hello); got != base.TLS.JA4 {
+		t.Fatalf("resumed JA4 = %s, want %s", got, base.TLS.JA4)
+	}
+}
+
+func testTLS13ResumeWithStandardServer(t *testing.T, clientProfile *profile.TLSClientProfile, curve CurveID) *clientHelloMsg {
+	t.Helper()
 	cert, roots := testCertificate(t)
-	serverConf := &stdtls.Config{Certificates: []stdtls.Certificate{stdCertificate(cert)}, NextProtos: []string{"h2"}}
-	clientConf := &Config{ServerName: testServerName, RootCAs: roots, ClientProfile: chrome.V133(), ClientSessionCache: NewLRUClientSessionCache(4)}
+	serverConf := &stdtls.Config{
+		Certificates: []stdtls.Certificate{stdCertificate(cert)}, NextProtos: []string{"h2"},
+		CurvePreferences: []stdtls.CurveID{stdtls.CurveID(curve)},
+	}
+	clientConf := &Config{ServerName: testServerName, RootCAs: roots, ClientProfile: clientProfile, ClientSessionCache: NewLRUClientSessionCache(4)}
 	clientConf.BeforeClientHelloMarshal = func(h *ClientHelloHookContext) error {
 		if !h.Retry {
 			// This value must be included in the PSK binder when resuming.
@@ -168,6 +180,7 @@ func TestTLS13ResumeWithStandardServer(t *testing.T) {
 		}
 		return nil
 	}
+	var hello *clientHelloMsg
 	for round := range 2 {
 		clientWire, serverWire := testWire(t, false)
 		client, server := Client(clientWire, clientConf), stdtls.Server(serverWire, serverConf)
@@ -191,24 +204,21 @@ func TestTLS13ResumeWithStandardServer(t *testing.T) {
 		state := client.ConnectionState()
 		resume := round == 1
 		if peer.err != nil || peer.state.DidResume != resume || state.DidResume != resume ||
-			state.Version != VersionTLS13 || state.NegotiatedProtocol != "h2" || state.CurveID != X25519MLKEM768 {
+			state.Version != VersionTLS13 || state.NegotiatedProtocol != "h2" || state.CurveID != curve {
 			t.Fatalf("round %d: client resume=%v, server resume=%v, version=%x, ALPN=%q, group=%v, error=%v",
 				round, state.DidResume, peer.state.DidResume, state.Version, state.NegotiatedProtocol, state.CurveID, peer.err)
 		}
-		hello := parseClientHello(t, state.HandshakeRaw.ClientHello)
+		hello = parseClientHello(t, state.HandshakeRaw.ClientHello)
 		if resume {
 			if hello.extensions[len(hello.extensions)-1] != extensionPreSharedKey ||
 				len(hello.pskIdentities) != 1 || len(hello.pskBinders) != 1 || len(hello.pskBinders[0]) != 32 {
 				t.Fatalf("invalid PSK extension: %x", hello.extensions)
 			}
-			base := loadChromeBaseline(t, "psk-chrome-1", "conn-002")
-			if got := clientJA4(hello); got != base.TLS.JA4 {
-				t.Fatalf("resumed JA4 = %s, want %s", got, base.TLS.JA4)
-			}
 		} else if slices.Contains(hello.extensions, extensionPreSharedKey) {
 			t.Fatal("cold connection advertised pre_shared_key")
 		}
 	}
+	return hello
 }
 
 func TestP256RetryAndHook(t *testing.T) {
