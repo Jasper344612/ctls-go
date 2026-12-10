@@ -1,10 +1,38 @@
 # ctls
 
-ctls 是纯 Go 的 TLS、HTTP/2 与 HTTP/1 服务端协议栈。`import "ctls"` 会注册 Chrome 客户端画像，以及 Nginx 服务端画像 `nginx/1.30-openssl3.5` 和 `nginx/1.31-openssl3.5`。用 `ctls.Profiles()` 查看画像，用 `profile.Register(...)` 注册自定义画像。
+ctls 是纯 Go 的 TLS 1.2/1.3、HTTP/2 和 HTTP/1.1 协议栈，零 uTLS、零 CGo。声明式版本画像定义握手、帧和报文头等线上行为，由通用协议引擎执行。
 
-## TLS 建连
+- **Chrome 客户端**复现 TLS 握手、TLS 1.3 PSK 会话恢复和 BoringSSL 的 Alert 与关闭行为，关闭策略支持 TCP FIN/RST。支持使用 `ech_outer_extensions` 的真实 ECH，以及 HTTP/2 和 HTTP/1.1 的线上请求头匹配。
+- **Nginx + OpenSSL 服务端**模拟 TLS 握手、会话票据、HTTP/2 帧和 HTTP/1.1 响应行为。
 
-`DialContext` 默认用地址中的主机名校验证书，并在返回前完成握手。代理已有底层连接时，可以用 `ctls.Client(raw, ...)` 或 `ctls.TLSServer(raw, ...)` 包装，再显式调用 `HandshakeContext`。
+## 内置画像
+
+| ID | 模拟目标 |
+| --- | --- |
+| `chrome/133` | Chrome for Testing 133.0.6943.141 客户端 |
+| `chrome/158` | Google Chrome 158.0.8127.108 客户端 |
+| `nginx/1.30-openssl3.5` | Nginx 1.30.9 + OpenSSL 3.5.10 服务端 |
+| `nginx/1.31-openssl3.5` | Nginx 1.31.10 + OpenSSL 3.5 服务端 |
+
+导入 `ctls` 即注册内置画像。用 `ctls.Profiles()` 列出已注册的 ID，用 `profile.Register(...)` 注册自定义画像，再用 `ctls.WithProfile(id)` 选用。
+
+## 包结构
+
+| 包 | 职责 |
+| --- | --- |
+| `ctls` | TLS 建连、HTTP 客户端传输和 HTTPS 服务端入口 |
+| `profile/` | 声明式画像类型与注册表 |
+| `profile/chrome` | Chrome 客户端版本画像 |
+| `profile/nginx` | Nginx + OpenSSL 服务端版本画像 |
+| `tls/` | TLS 握手与记录层 |
+| `h2/` | HTTP/2 客户端与服务端 |
+| `http1/` | HTTP/1.1 服务端。客户端回退由根包处理 |
+
+## 用法
+
+### TLS 建连
+
+`DialContext` 默认用地址中的主机名校验证书，并在返回前完成握手。已有 TCP 连接时，用 `ctls.Client` 或 `ctls.TLSServer` 包装，再调用 `HandshakeContext`。
 
 ```go
 package main
@@ -13,9 +41,11 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"time"
 
 	"ctls"
+	"ctls/tls"
 )
 
 func main() {
@@ -32,11 +62,38 @@ func main() {
 	defer conn.Close()
 	fmt.Printf("ALPN %q\n", conn.ConnectionState().NegotiatedProtocol)
 }
+
+func wrapClient(ctx context.Context, raw net.Conn, host string) (*tls.Conn, error) {
+	conn, err := ctls.Client(raw, ctls.WithServerName(host), ctls.WithProfile("chrome/133"))
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func wrapServer(ctx context.Context, raw net.Conn, cert tls.Certificate) (*tls.Conn, error) {
+	conn, err := ctls.TLSServer(raw,
+		ctls.WithProfile("nginx/1.30-openssl3.5"),
+		ctls.WithCertificates(cert),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
 ```
 
-## 标准 `net/http.Client`
+### 标准 `net/http.Client`
 
-`Transport` 按目标复用 HTTP/2 连接。服务端协商 HTTP/1.1 或省略 ALPN 时，标准 `net/http.Transport` 接管已握手的连接。HTTP/2 发送前会缓冲请求体，响应体可流式读取并保留服务端的内容编码。需要指定 HTTP/2 请求头顺序时，用 `h2.WithOrderedHeaders(req.Context(), headers)` 构造请求上下文。
+`ctls.NewTransport` 按 ALPN 选择 HTTP/2 或回退到 HTTP/1.1。使用 Chrome 画像时，两条路径都按画像发送线上请求头，默认使用画像的 `Accept-Encoding`，返回的 `Response.Body` 保留原始内容编码，无自动解压。HTTP/2 可用 `req.WithContext(h2.WithOrderedHeaders(req.Context(), headers))` 指定请求头顺序。
 
 ```go
 package main
@@ -67,9 +124,9 @@ func main() {
 }
 ```
 
-## Nginx HTTPS 服务端
+### Nginx HTTPS 服务端
 
-`ctls.NewServer` 接受标准 `http.Handler`。稳定版画像 `nginx/1.30-openssl3.5` 对应 Nginx 1.30.9 和 OpenSSL 3.5.10。服务端通过 ALPN 协商 HTTP/2 或 HTTP/1.1，客户端省略 ALPN 时使用 HTTP/1。有效的明文 HTTP 请求打到 HTTPS 端口时，连接会收到 HTTP 400 和 Nginx 的 497 专用页面。
+`ctls.NewServer` 接受标准 `http.Handler`，通过 ALPN 协商 HTTP/2 或 HTTP/1.1，客户端省略 ALPN 时使用 HTTP/1.1。`nginx/1.30-openssl3.5` 模拟 Nginx 1.30.9 + OpenSSL 3.5.10 的线上行为。HTTPS 端口收到有效的明文 HTTP 请求时返回 HTTP 400 和 497 专用页面。HTTP/2 会忽略发往未知非零流的 `RST_STREAM`。
 
 ```go
 package main
@@ -112,13 +169,13 @@ func main() {
 }
 ```
 
-已有底层连接时，可用 `srv.ServeConn(raw)` 处理单条连接。可用 `WithH2ServerProfile` 和 `WithHTTP1ServerProfile` 覆盖选中画像的 HTTP 行为。原来只包装 TLS 的 `ctls.Server(raw, ...)` 改名为 `ctls.TLSServer(raw, ...)`。
+已有 TCP 连接时，可用 `srv.ServeConn(raw)` 处理单条连接。
 
-HTTP 处理器的响应在内存中缓冲后发送。HTTP/2 请求体会先缓冲再交给处理器，单个请求体上限为 16 MiB。M3 画像对发往空闲流的 `RST_STREAM` 启用快速关闭，参考 Nginx 的实测行为会忽略这类帧。
-
-## REALITY 风格的握手 Hook
+### REALITY 风格的握手回调
 
 `WithBeforeClientHello` 在发送 ClientHello 前提供可写的 `SessionID` 和 `Random`，以及供读取的握手字节和临时密钥。下面演示如何写入自定义 SessionID。收到 HelloRetryRequest 后，重发的 ClientHello 必须保留第一次的值。
+
+Chrome 画像支持通过 `tls.Config.EncryptedClientHelloConfigList` 启用真实 ECH。先用 `ctls.WithTLSConfig` 传入配置，再选画像。启用真实 ECH 时须省略此回调。
 
 ```go
 package main
@@ -159,7 +216,11 @@ func main() {
 }
 ```
 
-## 测试
+## 当前范围与测试
+
+- 目前提供基于 TCP 的协议栈，暂无 QUIC 传输和 HTTP/3。
+- HTTP/2 客户端发送前会缓冲请求体。服务端先缓冲请求体再交给处理器，每个 HTTP/2 请求体上限为 16 MiB。
+- 画像 HTTPS 请求的 `Response.Body` 可流式读取，保留原始内容编码。
 
 ```sh
 go test -count=1 -race ./...
