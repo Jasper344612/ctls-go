@@ -1,5 +1,6 @@
-# Local planning docs, browser binaries, caches and sensitive capture artifacts
+# Local planning docs, test baselines, browser binaries, caches and sensitive capture artifacts
 PROJECT.md
+baselines/
 .cache/
 *.keys
 *.keylog
