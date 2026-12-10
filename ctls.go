@@ -257,7 +257,7 @@ func (o options) dialTLS(ctx context.Context, network, addr string) (*tls.Conn, 
 	}
 	conn := tls.Client(raw, cfg)
 	if err := conn.HandshakeContext(ctx); err != nil {
-		_ = raw.Close()
+		_ = conn.Close()
 		return nil, err
 	}
 	return conn, nil

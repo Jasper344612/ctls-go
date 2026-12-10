@@ -346,3 +346,63 @@ func serveHTTP(raw net.Conn, cfg *tls.Config, alpn []string, closeFirst bool) {
 		}
 	}
 }
+
+func TestDialContextFatalAlertClosesWithFIN(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("TCP loopback unavailable: %v", err)
+	}
+	_ = ln.Close()
+
+	srvCfg, pool := certificate(t)
+
+	runCase := func(t *testing.T, clientOpts ...ctls.Option) {
+		t.Helper()
+		srvLn, err := net.Listen("tcp", "127.0.0.1:0")
+		check(t, err)
+		defer srvLn.Close()
+
+		eofCh := make(chan error, 1)
+		go func() {
+			raw, err := srvLn.Accept()
+			if err != nil {
+				eofCh <- err
+				return
+			}
+			defer raw.Close()
+			_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+			srv := tls.Server(raw, &tls.Config{
+				Certificates: srvCfg.Certificates,
+				NextProtos:   []string{"h2"},
+				MinVersion:   tls.VersionTLS13,
+				MaxVersion:   tls.VersionTLS13,
+			})
+			_ = srv.Handshake()
+			// Drain remaining client bytes on the underlying TCP socket to observe FIN (io.EOF) vs RST.
+			_, err = io.Copy(io.Discard, raw)
+			eofCh <- err
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		opts := append([]ctls.Option{
+			ctls.WithProfile("chrome/133"),
+		}, clientOpts...)
+		conn, err := ctls.DialContext(ctx, "tcp", srvLn.Addr().String(), opts...)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatal("expected handshake failure")
+		}
+		if eofErr := <-eofCh; eofErr != nil {
+			t.Fatalf("expected clean TCP FIN (nil from io.Copy), got: %v", eofErr)
+		}
+	}
+
+	t.Run("unknown_ca_fin", func(t *testing.T) {
+		runCase(t, ctls.WithServerName(testHost), ctls.WithRootCAs(x509.NewCertPool()))
+	})
+
+	t.Run("wrong_san_fin", func(t *testing.T) {
+		runCase(t, ctls.WithServerName("wrong."+testHost), ctls.WithRootCAs(pool))
+	})
+}
